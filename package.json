@@ -15,7 +15,7 @@
     "dist:win": "electron-builder --win --x64"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.13.0"
   },
   "devDependencies": {
     "electron": "^38.1.0",
@@ -36,9 +36,11 @@
       "history-export.js",
       "source-attribution.js",
       "station-accounting.js",
+      "usage-normalization.js",
       "model-pricing.js",
       "harness-usage.js",
       "workbuddy-usage.js",
+      "cc-switch-usage.js",
       "usage-store.js",
       "scripts/extract-harness-usage.js",
       "public/**/*",

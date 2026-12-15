@@ -17,7 +17,7 @@ process.once('SIGINT', close);
 
 try {
   const config = buildLaunchConfig({ mode: 'web' });
-  service = createServer({ ...config, pricingEnabled: true, harnessEnabled: true, workBuddyEnabled: true, sqliteEnabled: true });
+  service = createServer({ ...config, pricingEnabled: true, harnessEnabled: true, workBuddyEnabled: true, sqliteEnabled: true, ccSwitchEnabled: true });
   service.ready.then((port) => {
     if (!process.connected) return close();
     process.send({ type: 'ready', port });

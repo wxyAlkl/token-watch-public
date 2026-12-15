@@ -40,7 +40,7 @@ test('Harness API sync imports once, preserves identity across generation change
   assert.equal(first.cliSync.harness.importedCount, 2);
   assert.equal(first.cliSync.harness.inheritedRecords, 1);
   assert.equal(first.stations[0].tokens, 0);
-  assert.equal(first.aggregate.totalTokens, 84);
+  assert.equal(first.aggregate.totalTokens, 0);
   assert.equal((await sync()).unmatched.length, 0);
   writeRows(current, rows(4, 10));
   const migrated = await sync();

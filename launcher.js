@@ -53,7 +53,7 @@ function printHelp() {
 }
 
 function startWeb(config) {
-  const server = createServer({ dataDir: config.dataDir, runtime: config.runtime, port: config.port, pricingEnabled: true, harnessEnabled: true, workBuddyEnabled: true, sqliteEnabled: true });
+  const server = createServer({ dataDir: config.dataDir, runtime: config.runtime, port: config.port, pricingEnabled: true, harnessEnabled: true, workBuddyEnabled: true, sqliteEnabled: true, ccSwitchEnabled: true });
   const close = async () => { await server.close().catch(() => {}); };
   process.once('SIGINT', () => close().finally(() => process.exit(0)));
   process.once('SIGTERM', () => close().finally(() => process.exit(0)));

@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { tokenBreakdown } = require('./station-accounting');
 
 const session = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const count = n => Number.isSafeInteger(n) && n >= 0;
@@ -87,4 +88,35 @@ async function readWorkBuddyUsage(root, cache = new Map()) {
   return { records: [...records.values()], diagnostics };
 }
 
-module.exports = { readWorkBuddyUsage };
+// A ghost can hold imported session history without representing a relay endpoint.
+function isWorkBuddyHistoryStation(station, mappings = []) {
+  if (!station.ghost || station.baseUrl) return false;
+  const calls = (station.calls || []).filter(call => call.sourceType !== 'manual-adjustment');
+  if (calls.length) return calls.every(call => call.sourceType === 'workbuddy');
+  const rules = mappings.filter(rule => rule.stationId === station.id);
+  return rules.length > 0 && rules.every(rule => rule.source === 'WorkBuddy');
+}
+
+function workBuddyUsageSummary(state) {
+  const usage = { calls: 0, tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, lastCallAt: null,
+    status: state.cliSync?.workBuddy?.status || 'pending' };
+  const seen = new Set();
+  function collect(calls) {
+    for (const call of calls || []) {
+      if (call.sourceType !== 'workbuddy') continue;
+      if (call.importKey && seen.has(call.importKey)) continue;
+      if (call.importKey) seen.add(call.importKey);
+      const parts = tokenBreakdown(call);
+      usage.calls++;
+      usage.tokens += parts.total;
+      for (const key of ['input', 'output', 'cacheRead', 'cacheWrite']) usage[key] += parts[key];
+      const time = Date.parse(call.timestamp);
+      if (Number.isFinite(time) && (usage.lastCallAt === null || time > usage.lastCallAt)) usage.lastCallAt = time;
+    }
+  }
+  collect(state.cliCalls);
+  for (const station of state.stations) collect(station.calls);
+  return usage;
+}
+
+module.exports = { readWorkBuddyUsage, isWorkBuddyHistoryStation, workBuddyUsageSummary };

@@ -26,13 +26,17 @@ const { compile } = require('../../model-pricing');
     await page.goto(`http://127.0.0.1:${app.port}/#calls`); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#logUsage').innerText(), '$ 2.00');
     assert.equal(await page.locator('#logRpm').innerText(), '1');
-    assert.equal(await page.locator('#logTpm').innerText(), '1M');
+    assert.equal(await page.locator('#logTpm').innerText(), '1,000,000');
     assert.match(await page.locator('#callsBody').innerText(), /models.dev/);
     assert.match(await page.locator('#logPricingStatus').innerText(), /models.dev/);
     await page.locator('#refreshPricingButton').click(); await page.waitForLoadState('networkidle');
     await page.locator('[data-nav="overview"]').click();
-    assert.match(await page.locator('#totalSpend').innerText(), /300/);
-    assert.equal(await page.locator('#totalTokens').innerText(), '9,000,000');
+    // No balance decrease has been observed. Remote totals are reported separately.
+    assert.equal(await page.locator('#totalSpend').innerText(), '¥ 0.00');
+    assert.equal(await page.locator('#totalTokens').innerText(), '1,000,000');
+    const { stations: [station] } = await (await page.request.get(`http://127.0.0.1:${app.port}/api/stations`)).json();
+    assert.equal(station.reportedTotalSpend, 300);
+    assert.equal(station.reportedTotalTokens, 9000000);
     assert.deepEqual(errors, []);
     console.log('PASS: USD catalog estimate, manual exclusion, independent CNY station totals and remote tokens');
   } finally { if (browser) await browser.close(); await app.close(); fs.unlinkSync(file); fs.rmdirSync(root); }

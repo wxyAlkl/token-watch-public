@@ -6,7 +6,7 @@ const balanceAlerts = require('./public/balance-alerts');
 const { FloatingService } = require('./floating-service');
 const { startupController } = require('./floating-startup');
 const { BALL_SIZE, PANEL_WIDTH, panelBounds, islandBounds } = require('./floating-layout');
-const { isOfficialStation, officialAccounts } = require('./public/monitor-channels');
+const { isOfficialStation, officialAccounts, selectedOfficialAccount } = require('./public/monitor-channels');
 const { orderStations } = require('./floating-island');
 const { advanceIslandState, toggleIslandMode } = require('./floating-island-state');
 const iconDir = path.join(__dirname, 'public', 'icons');
@@ -55,6 +55,7 @@ let pollTimer = null;
 let modeRevision = 0;
 let pollingRevision = null;
 let channelMode = 'official';
+let officialAccountId = 'codex';
 let dragState = null;
 let syncing = false;
 let lastPanelHideAt = 0;
@@ -87,35 +88,49 @@ function positionFile() {
 }
 
 function styleFile() { return path.join(app.getPath('userData'), 'floating-style.json'); }
-function loadStyle() {
-  try { return JSON.parse(fs.readFileSync(styleFile(), 'utf8')).style === 'island' ? 'island' : 'ball'; }
-  catch { return 'ball'; }
-}
-function loadChannelMode() {
-  try { return JSON.parse(fs.readFileSync(styleFile(), 'utf8')).channel === 'relay' ? 'relay' : 'official'; }
-  catch { return 'official'; }
+function loadPreferences() {
+  let saved;
+  try { saved = JSON.parse(fs.readFileSync(styleFile(), 'utf8')); } catch {}
+  floatingStyle = saved?.style === 'island' ? 'island' : 'ball';
+  channelMode = saved?.channel === 'relay' ? 'relay' : 'official';
+  const id = saved?.officialAccountId;
+  officialAccountId = id === 'workbuddy' || (typeof id === 'string' && /^deepseek:.+$/.test(id)) ? id : 'codex';
 }
 function dashboardUrl() { return DASHBOARD_URL + (channelMode === 'official' ? '#official' : '#stations'); }
 function displayedCount() {
+  if (channelMode === 'official') return 1;
   const summary = latest?.ok ? latest : latest?.cached;
-  return summary?.accounts?.length ?? summary?.stations?.length ?? 0;
+  return summary?.stations?.length ?? 0;
+}
+function displayedSummary() {
+  const snapshot = latest || { ok: false, channel: channelMode, loading: true };
+  if (snapshot.channel !== 'official') return snapshot;
+  const accounts = snapshot.accounts || snapshot.cached?.accounts || [];
+  return { channel: 'official', ok: snapshot.ok, loading: Boolean(snapshot.loading),
+    stale: !snapshot.ok && accounts.some(a => a.id === officialAccountId),
+    account: selectedOfficialAccount(accounts, officialAccountId) };
+}
+function publishSummary() {
+  broadcast('floating:summary', displayedSummary());
+  updateTray();
 }
 function setChannelMode(mode) {
   if (!['official', 'relay'].includes(mode) || channelMode === mode) return;
   channelMode = mode;
   modeRevision++;
-  saveStyle();
+  savePreferences();
   latest = { ok: false, channel: mode, loading: true };
   lastGoodSummary = null;
   lastGoodAt = null;
-  broadcast('floating:summary', latest);
-  updateTray();
+  publishSummary();
   poll();
 }
-function saveStyle() {
+function savePreferences() {
   try {
-    fs.mkdirSync(path.dirname(styleFile()), { recursive: true });
-    fs.writeFileSync(styleFile(), JSON.stringify({ style: floatingStyle, channel: channelMode }));
+    const file = styleFile();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file + '.tmp', JSON.stringify({ style: floatingStyle, channel: channelMode, officialAccountId }));
+    fs.renameSync(file + '.tmp', file);
   } catch {}
 }
 
@@ -263,7 +278,7 @@ function setFloatingStyle(style) {
   islandLeaveAt = 0;
   islandIdleAt = 0;
   tucked = false;
-  saveStyle();
+  savePreferences();
   if (style === 'island') {
     positionIsland();
     ballWin.loadFile(path.join(__dirname, 'floating.html'), { query: { view: 'island' } });
@@ -451,11 +466,10 @@ async function poll() {
       official ? fetchJson('/api/codex/account', 45000).catch(() => null) : null
     ]);
     if (revision !== modeRevision) return latest;
-    latest = official ? { ok: true, channel: 'official', accounts: officialAccounts(state.stations, codex), at: Date.now() } : buildSummary(state, health, activity);
+    latest = official ? { ok: true, channel: 'official', accounts: officialAccounts(state.stations, codex, state.workBuddyUsage), at: Date.now() } : buildSummary(state, health, activity);
     lastGoodSummary = latest;
     lastGoodAt = Date.now();
-    broadcast('floating:summary', latest);
-    updateTray();
+    publishSummary();
     if (panelOpen) positionPanel();
     if (floatingStyle === 'island' && islandMode === 'expanded') positionIsland();
     // A hidden companion must keep syncing even when no browser tab is open.
@@ -478,8 +492,7 @@ async function poll() {
       lastGoodAt,
       cached: lastGoodSummary
     };
-    broadcast('floating:summary', latest);
-    updateTray();
+    publishSummary();
     return latest;
   } finally {
     if (pollingRevision === revision) pollingRevision = null;
@@ -502,7 +515,8 @@ async function triggerRefresh(scope = channelMode) {
     const response = await fetch(API_BASE + '/api/stations/refresh-all' + params, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(180000) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     await codexRead;
-    if (scope !== 'official') await fetch(API_BASE + '/api/logs/sync-cli', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(120000) }).catch(() => null);
+    const usageSync = await fetch(API_BASE + '/api/logs/sync-cli', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(120000) });
+    if (!usageSync.ok) throw new Error(`本机会话同步失败（HTTP ${usageSync.status}）`);
     return { ok: true };
   } catch (error) {
     return { ok: false, error: String(error.message || error) };
@@ -599,6 +613,12 @@ function recoverBall() {
 }
 
 function menuTemplate() {
+  const accounts = latest?.accounts || latest?.cached?.accounts || officialAccounts([], null);
+  const choices = accounts.slice();
+  if (!choices.some(account => account.id === officialAccountId)) {
+    const missing = selectedOfficialAccount(accounts, officialAccountId);
+    choices.push({ id: missing.id, name: missing.name + '（暂不可用）' });
+  }
   return [
     { label: '打开工作台', click: () => shell.openExternal(dashboardUrl()) },
     { label: '立即刷新', enabled: !syncing, click: () => { triggerRefresh().catch(() => {}); } },
@@ -611,6 +631,14 @@ function menuTemplate() {
       { label: '官方账号', type: 'radio', checked: channelMode === 'official', click: () => setChannelMode('official') },
       { label: '中转站', type: 'radio', checked: channelMode === 'relay', click: () => setChannelMode('relay') }
     ] },
+    { label: '显示的官方账号', enabled: channelMode === 'official', submenu: choices.map(account => ({
+      label: account.name, type: 'radio', checked: account.id === officialAccountId,
+      click: () => {
+        officialAccountId = account.id;
+        savePreferences();
+        publishSummary();
+      }
+    })) },
     { label: '悬浮样式', submenu: [
       { label: '圆球', type: 'radio', checked: floatingStyle === 'ball', click: () => setFloatingStyle('ball') },
       { label: '顶部灵动岛', type: 'radio', checked: floatingStyle === 'island', click: () => setFloatingStyle('island') }
@@ -636,12 +664,13 @@ function createDesktopShortcut() {
 
 function updateTray() {
   if (!tray || tray.isDestroyed()) return;
-  const status = latest?.ok ? latest.status : null;
+  const summary = displayedSummary();
+  const status = summary.ok ? summary.status : null;
   const problems = status ? status.modelErrors + status.usageErrors + status.alerts : 0;
-  const accounts = latest?.accounts;
-  const state = accounts ? (accounts.every(a => a.state === 'ok') ? 'online' : 'warning') : !status ? 'offline' : status.syncing ? 'syncing' : problems ? 'warning' : 'online';
+  const account = summary.account;
+  const state = !summary.ok ? 'offline' : account ? (account.state === 'ok' ? 'online' : 'warning') : status.syncing ? 'syncing' : problems ? 'warning' : 'online';
   tray.setImage(trayImage(state));
-  tray.setToolTip(accounts ? '官方账号 · ' + accounts.map(a => a.name + ' ' + a.value).join(' · ') : status ? `Token Watch · ${status.online}/${status.active} 在线 · ${problems} 项提醒` : 'Token Watch · ' + (serviceError || '正在连接后台'));
+  tray.setToolTip(account ? `${account.name} · ${account.value} · ${summary.stale ? '上次数据' : account.label}` : status ? `Token Watch · ${status.online}/${status.active} 在线 · ${problems} 项提醒` : 'Token Watch · ' + (serviceError || '正在连接后台'));
   tray.setContextMenu(Menu.buildFromTemplate(menuTemplate()));
 }
 
@@ -705,7 +734,10 @@ function createPanel() {
 }
 
 function registerIpc() {
-  ipcMain.handle('floating:get-summary', async () => latest || await poll() || { ok: false, channel: channelMode, loading: true });
+  ipcMain.handle('floating:get-summary', async () => {
+    if (!latest) await poll();
+    return displayedSummary();
+  });
   ipcMain.handle('floating:set-channel', (_event, mode) => { setChannelMode(mode); });
   ipcMain.handle('floating:get-island-state', () => ({ mode: islandMode }));
   ipcMain.handle('floating:set-island-reduced-motion', (_event, enabled) => {
@@ -916,8 +948,8 @@ async function runIslandCapture() {
 
 app.whenReady().then(async () => {
   if (process.platform === 'win32') app.setAppUserModelId('local.tokenwatch.floating');
-  channelMode = loadChannelMode();
-  floatingStyle = ISLAND_CAPTURE ? 'island' : loadStyle();
+  loadPreferences();
+  if (ISLAND_CAPTURE) floatingStyle = 'island';
   registerIpc();
   createBall();
   startIslandPointerWatch();

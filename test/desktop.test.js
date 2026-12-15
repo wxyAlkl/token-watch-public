@@ -70,7 +70,7 @@ test('frontend exposes four independent hash-routed views including official acc
   assert.match(styles, /\.log-table-wrap \{ height: 320px;/);
   assert.match(styles, /\.log-table th[^}]*position: sticky/);
   assert.match(html, /当前额度已用/);
-  assert.match(html, /累计额度 - 当前余额/);
+  assert.match(html, /可信额度上限 - 当前余额/);
   assert.match(html, /调用数/);
   assert.match(html, /Token 总量/);
   assert.match(app, /usageByUnit/);

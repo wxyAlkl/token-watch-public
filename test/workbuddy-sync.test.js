@@ -57,6 +57,11 @@ for (const sqliteEnabled of [false, true]) test(`WorkBuddy sync is idempotent ac
       assert.equal(sync.status, 200);
       const result = await sync.json();
       assert.equal(result.cliSync.workBuddy.importedCount, expected);
+      assert.equal(result.imported.length, expected);
+      assert.equal(result.unmatched.length, 0);
+      assert.equal(result.sourceAttribution.unresolvedCount, 0);
+      assert.deepEqual(result.workBuddyUsage, { calls: 1, tokens: 112, input: 30, output: 12, cacheRead: 70, cacheWrite: 0,
+        lastCallAt: 1700000000123, status: 'online' });
       assert.equal(result.aggregate.totalTokens, 0);
       const page = await (await fetch(base + '/api/logs?range=all&type=usage&sourceApp=WorkBuddy')).json();
       assert.equal(page.logs.length, 1);

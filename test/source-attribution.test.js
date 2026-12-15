@@ -39,7 +39,7 @@ for (const sqliteEnabled of [false, true]) {
     assert.equal((await api('/api/source-attribution')).unresolvedCount, 4);
     let result = await api('/api/source-attribution', 'POST', { source, stationId: 'a' });
     assert.equal(result.movedCount, 125); assert.equal(result.sourceAttribution.unresolvedCount, 3);
-    assert.equal(result.aggregate.totalTokens, before.aggregate.totalTokens);
+    assert.equal(result.aggregate.totalTokens, before.aggregate.totalTokens + 2000);
     assert.deepEqual(result.aggregate.totalSpendByUnit, before.aggregate.totalSpendByUnit);
     let logs = await api('/api/logs?range=all&pageSize=all');
     assert.equal(logs.logs.length, 128);
@@ -61,7 +61,7 @@ for (const sqliteEnabled of [false, true]) {
     assert.equal(result.imported.length, 1); assert.equal(result.unmatched.length, 0);
     assert.equal(result.stations.find(station => station.id === 'b').tokenBreakdown.total, 2010);
     result = await api('/api/logs/sync-cli', 'POST', {});
-    assert.equal(result.imported.length, 0); assert.equal(result.aggregate.totalTokens, before.aggregate.totalTokens + 10);
+    assert.equal(result.imported.length, 0); assert.equal(result.aggregate.totalTokens, before.aggregate.totalTokens + 2010);
     result = await api('/api/source-attribution', 'POST', { source: 'A 的旧名称', stationId: 'a' });
     assert.equal(result.sourceAttribution.unresolvedCount, 2);
     // Creating a same-name destination still resolves the source before adding it to the list.
@@ -82,7 +82,7 @@ for (const sqliteEnabled of [false, true]) {
     const bundle = await api('/api/history/export?kind=all&range=all');
     assert.equal(bundle.datasets.tokens.rows.length, 129); assert.equal(bundle.datasets.quota.count, 1);
     assert.equal(bundle.datasets.corrections.count, 1);
-    assert.equal(bundle.datasets.summary.rows.reduce((sum, row) => sum + row.totalTokens, 0), before.aggregate.totalTokens + 10);
+    assert.equal(bundle.datasets.summary.rows.reduce((sum, row) => sum + row.totalTokens, 0), before.aggregate.totalTokens + 2026);
     assert.equal(bundle.datasets.summary.rows.find(row => row.stationId === ghost.id).monitoring, '幽灵（仅记录）');
     await app.close(); await start();
     assert.equal((await api('/api/source-attribution')).unresolvedCount, 0);

@@ -36,3 +36,6 @@ AGENTS.md
 CLAUDE.md
 PROJECT.md
 *.jsonl
+materials/
+docs/superpowers/
+docs/*.md

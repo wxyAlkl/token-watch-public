@@ -45,7 +45,18 @@ const initSqlJs = require('sql.js');
   fs.writeFileSync(dbPath, Buffer.from(db.export())); db.close();
   const missing = path.join(root, 'no-cli-data');
   const options = { sqliteEnabled: true, dataDir: root, port: 0, ccSwitchDbPath: dbPath,
-    cliPaths: { codexSessions: missing, codexConfig: missing, claudeProjects: missing, harnessSessions: missing } };
+    codexAccount: async () => ({
+      status: 'connected', plan: 'Plus · 示例账号', checkedAt: now,
+      windows: [
+        { bucket: 'codex', kind: 'primary', minutes: 300, remaining: 82, resetsAt: Math.floor(now / 1000) + 7200 },
+        { bucket: 'codex', kind: 'secondary', minutes: 10080, remaining: 64, resetsAt: Math.floor(now / 1000) + 259200 }
+      ],
+      usage: { total: 2486300, days: [28150, 14800, 6200].map((tokens, i) => ({
+        date: new Date(now - i * 86400000).toISOString().slice(0, 10), tokens
+      })) }
+    }),
+    cliPaths: { codexSessions: missing, codexConfig: missing, claudeProjects: missing,
+      harnessSessions: missing, workBuddyProjects: missing } };
   const app = createServer({ ...options, runtime: 'web' });
   await app.ready;
   fs.mkdirSync(path.join(root, 'desktop'));

@@ -373,7 +373,7 @@ test('server reads AHE usage plans with its token endpoint', async (t) => {
       return;
     }
     if (req.url === '/api/usage/token/') {
-      assert.equal(req.headers.authorization, 'Bearer ahe-key');
+      assert.equal(req.headers.authorization, 'Bearer fixture-key');
       assert.equal(req.headers['user-agent'], 'cc-switch/1.0');
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ code: 200, data: {
@@ -392,13 +392,13 @@ test('server reads AHE usage plans with its token endpoint', async (t) => {
   const upstreamUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
   fs.mkdirSync(root, { recursive: true });
   fs.writeFileSync(path.join(root, 'stations.json'), JSON.stringify({ settings: { refreshMinutes: 5 }, stations: [{
-    id: 'ahe', name: 'AHE API', baseUrl: upstreamUrl, statsUrl: `${upstreamUrl.replace('/v1', '')}/api/usage/token/`, apiKey: 'ahe-key', calls: [], trend: []
+    id: 'token-demo', name: 'Token plan demo', baseUrl: upstreamUrl, statsUrl: `${upstreamUrl.replace('/v1', '')}/api/usage/token/`, apiKey: 'fixture-key', calls: [], trend: []
   }] }));
   const app = createServer({ dataDir: root, port: 0 });
   await app.ready;
   t.after(async () => { await app.close(); await new Promise((resolve) => upstream.close(resolve)); fs.rmSync(root, { recursive: true, force: true }); });
 
-  const refreshed = await request(app.port, 'POST', '/api/stations/ahe/refresh', {});
+  const refreshed = await request(app.port, 'POST', '/api/stations/token-demo/refresh', {});
   assert.equal(refreshed.status, 200);
   const station = refreshed.body.stations[0];
   assert.equal(station.status, 'online');
@@ -475,7 +475,7 @@ test('server reads Aixhan remaining balance with an encoded key query', async (t
     }
     if (req.url?.startsWith('/api/public/usage/stats?')) {
       const query = new URL(req.url, 'http://127.0.0.1').searchParams;
-      assert.equal(query.get('key'), 'aixhan key+/');
+      assert.equal(query.get('key'), 'test key+/');
       assert.equal(req.headers.authorization, undefined);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: { remaining: 7.25 } }));
@@ -487,13 +487,13 @@ test('server reads Aixhan remaining balance with an encoded key query', async (t
   const upstreamUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
   fs.mkdirSync(root, { recursive: true });
   fs.writeFileSync(path.join(root, 'stations.json'), JSON.stringify({ settings: { refreshMinutes: 5 }, stations: [{
-    id: 'aixhan', name: '爱享 API', baseUrl: upstreamUrl, statsUrl: `${upstreamUrl.replace('/v1', '')}/api/public/usage/stats?key=old-secret`, apiKey: 'aixhan key+/', calls: [], trend: []
+    id: 'stats-demo', name: 'Usage stats demo', baseUrl: upstreamUrl, statsUrl: `${upstreamUrl.replace('/v1', '')}/api/public/usage/stats?key=old-secret`, apiKey: 'test key+/', calls: [], trend: []
   }] }));
   const app = createServer({ dataDir: root, port: 0 });
   await app.ready;
   t.after(async () => { await app.close(); await new Promise((resolve) => upstream.close(resolve)); fs.rmSync(root, { recursive: true, force: true }); });
 
-  const refreshed = await request(app.port, 'POST', '/api/stations/aixhan/refresh', {});
+  const refreshed = await request(app.port, 'POST', '/api/stations/stats-demo/refresh', {});
   assert.equal(refreshed.status, 200);
   const station = refreshed.body.stations[0];
   assert.equal(station.status, 'online');
@@ -530,7 +530,7 @@ test('server builds a live token trend and supports per-station balance units', 
   fs.mkdirSync(root, { recursive: true });
   fs.writeFileSync(path.join(root, 'stations.json'), JSON.stringify({ settings: { refreshMinutes: 5 }, stations: [
     { id: 'example-relay', name: 'Example Relay', baseUrl: 'https://www.micuapi.ai/v1', calls: [{ timestamp: recent, tokens: 42 }], trend: [] },
-    { id: 'ahe', name: 'AHE', baseUrl: 'https://aheapi.com/v1', calls: [], trend: [] }
+    { id: 'usd-demo', name: 'USD example', baseUrl: 'https://usd.example/v1', calls: [], trend: [] }
   ] }));
   const app = createServer({ dataDir: root, port: 0 });
   await app.ready;
@@ -538,11 +538,11 @@ test('server builds a live token trend and supports per-station balance units', 
 
   const initial = await request(app.port, 'GET', '/api/stations');
   assert.equal(initial.body.stations.find((station) => station.id === 'example-relay').balanceUnit, 'CNY');
-  assert.equal(initial.body.stations.find((station) => station.id === 'ahe').balanceUnit, 'USD');
+  assert.equal(initial.body.stations.find((station) => station.id === 'usd-demo').balanceUnit, 'USD');
   assert.equal(initial.body.stations.find((station) => station.id === 'example-relay').trend.reduce((sum, value) => sum + value, 0), 42);
 
-  const updated = await request(app.port, 'PATCH', '/api/stations/ahe', { balanceUnit: 'CNY' });
-  assert.equal(updated.body.stations.find((station) => station.id === 'ahe').balanceUnit, 'CNY');
+  const updated = await request(app.port, 'PATCH', '/api/stations/usd-demo', { balanceUnit: 'CNY' });
+  assert.equal(updated.body.stations.find((station) => station.id === 'usd-demo').balanceUnit, 'CNY');
 });
 
 test('server keeps an unqueried balance distinct from a real zero balance', async (t) => {
@@ -702,7 +702,7 @@ test('server keeps more than 100 persisted call logs and reports units accuratel
   assert.deepEqual(logs.body.summary.usageByUnit, { USD: 0.000808 });
 });
 
-test('server includes unmatched CLI usage in the aggregate trend', async (t) => {
+test('server keeps unmatched CLI usage in logs and excludes it from station overview', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-watch-cli-trend-'));
   const recent = new Date(Date.now() - 30 * 60 * 1000).toISOString();
   fs.mkdirSync(root, { recursive: true });
@@ -714,7 +714,9 @@ test('server includes unmatched CLI usage in the aggregate trend', async (t) => 
   t.after(async () => { await app.close(); fs.rmSync(root, { recursive: true, force: true }); });
 
   const state = await request(app.port, 'GET', '/api/stations');
-  assert.equal(state.body.aggregate.trend.reduce((sum, value) => sum + value, 0), 42);
+  assert.equal(state.body.aggregate.trend.reduce((sum, value) => sum + value, 0), 0);
+  assert.equal(state.body.aggregate.totalTokens, 0);
+  assert.equal((await request(app.port, 'GET', '/api/logs?range=all')).body.summary.tokenCount, 42);
 });
 
 test('server imports OpenAI-compatible providers from a CC Switch SQLite database', async (t) => {

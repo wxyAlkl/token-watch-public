@@ -14,7 +14,7 @@ const defaultPricing = { input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0
 let usageTemplateRequest = 0;
 const pageMeta = {
   overview: { breadcrumb: '监控总览', title: '消耗监控总览', description: '查看全部已建站点的额度、Token 用量与连接状态。' },
-  official: { breadcrumb: '官方渠道', title: '官方账号', description: '查看 Codex 订阅额度和 DeepSeek 官方 API 余额。' },
+  official: { breadcrumb: '官方渠道', title: '官方账号', description: '查看 Codex 订阅额度、WorkBuddy 会话用量和 DeepSeek 官方 API 余额。' },
   stations: { breadcrumb: '中转站', title: '中转站资产', description: '管理 API 地址、凭证与每个中转站的实时连接状态。' },
   calls: { breadcrumb: '消耗日志', title: '消耗日志', description: '分别查看 Token 用量分项、额度余额差额和请求运行明细。' }
 };
@@ -35,6 +35,17 @@ function groupedMoney(groups, fallbackValue = null) {
 }
 function compact(value) { return DashboardFormat.compact(value); }
 function tokenCount(value) { return Number(value || 0).toLocaleString('zh-CN'); }
+
+function renderWorkBuddyUsage(usage) {
+  const known = usage && (usage.calls > 0 || usage.status === 'online');
+  const format = value => known ? tokenCount(value) : '—';
+  $('#workBuddyTotal').textContent = format(usage?.tokens);
+  $('#workBuddyCalls').textContent = format(usage?.calls);
+  $('#workBuddyParts').textContent = known
+    ? `输入 ${tokenCount(usage.input)} · 输出 ${tokenCount(usage.output)} · 缓存读取 ${tokenCount(usage.cacheRead)} · 缓存写入 ${tokenCount(usage.cacheWrite)}` : '';
+  const lastCall = usage?.lastCallAt != null ? `最近调用 ${new Date(usage.lastCallAt).toLocaleString('zh-CN')}` : '';
+  $('#workBuddyStatus').textContent = [MonitorChannels.workBuddyStatus(usage), lastCall].filter(Boolean).join(' · ');
+}
 
 function renderCodexAccount(data) {
   const metrics = $('#codexAccountMetrics');
@@ -190,9 +201,10 @@ function applyLogTypeFilter(result) {
   result.summary.usageByUnit = measured.reduce((groups, log) => {
     if (log.cost == null) return groups;
     const unit = log.costUnit || 'USD';
-    groups[unit] = Number(((groups[unit] || 0) + Number(log.cost || 0)).toFixed(6));
+    groups[unit] = (groups[unit] || 0) + Number(log.cost || 0);
     return groups;
   }, {});
+  for (const unit of Object.keys(result.summary.usageByUnit)) result.summary.usageByUnit[unit] = Number(result.summary.usageByUnit[unit].toFixed(6));
   result.summary.usage = Object.keys(result.summary.usageByUnit).length === 1 ? Object.values(result.summary.usageByUnit)[0] : null;
   result.summary.requestCount = result.logs.filter(log => log.sourceType !== 'manual-adjustment').length;
   result.summary.tokenCount = measured.reduce((sum, log) => sum + log.tokens, 0);
@@ -242,7 +254,7 @@ function renderOverviewCharts() {
   $('#overviewRequestCount').textContent = `${tokenCount(stats.requests)} 次调用`;
   $('#chartTokenTotal').textContent = compact(stats.tokens);
   $('#chartTokenTotal').title = tokenCount(stats.tokens);
-  $('#modelStatsBody').innerHTML = stats.models.map((model, index) => `<tr><td><span class="model-key" style="background:${OverviewCharts.colors[Math.min(index, 6)]}"></span><span title="${escapeHtml(model.model)}">${escapeHtml(model.model)}</span></td><td>${tokenCount(model.requests)}</td><td title="${tokenCount(model.tokens)}">${compact(model.tokens)}</td><td>${currencyLines(model.actualCostByUnit, 4)}</td><td class="estimated-cost">${currencyLines(model.estimatedCostByUnit, 4)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty-row">暂无调用数据</td></tr>';
+  $('#modelStatsBody').innerHTML = stats.models.map((model, index) => `<tr><td><span class="model-key" style="background:${OverviewCharts.colors[Math.min(index, 6)]}"></span><span title="${escapeHtml(model.model)}">${escapeHtml(model.model)}</span></td><td>${tokenCount(model.requests)}</td><td title="${tokenCount(model.tokens)}">${compact(model.tokens)}</td></tr>`).join('') || '<tr><td colspan="3" class="empty-row">暂无已归属调用数据</td></tr>';
   OverviewCharts.render(stats);
 }
 
@@ -303,7 +315,26 @@ function updateTrustUI() {
 }
 
 let heartbeatTimer = null;
+let routeUpdateTimer = null;
+let routeUpdateRunning = false;
 function startHeartbeat() {
+  clearInterval(routeUpdateTimer);
+  routeUpdateTimer = setInterval(async () => {
+    if (document.hidden || state.booting || state.syncing || routeUpdateRunning || !state.data) return;
+    routeUpdateRunning = true;
+    try {
+      const health = await request('/api/health');
+      if (!health.routing || health.routing.checkedAt === state.data.cliSync?.ccSwitch?.checkedAt) return;
+      const data = await request('/api/stations');
+      if (state.syncing || state.booting) return;
+      state.data = data;
+      await searchLogs(null, true);
+      render();
+      await loadOverview();
+      if (state.page === 'calls') await loadCurrentHistory();
+    } catch { /* The heartbeat handles service errors. */ }
+    finally { routeUpdateRunning = false; }
+  }, 3000);
   clearInterval(heartbeatTimer);
   heartbeatTimer = setInterval(async () => {
     try {
@@ -328,7 +359,7 @@ function startHeartbeat() {
   }, 30000);
 }
 
-const CLIENT_CACHE_KEY = `token-watch-${document.body.dataset.runtime}-client-cache-v1`;
+const CLIENT_CACHE_KEY = `token-watch-${document.body.dataset.runtime}-client-cache-v2`;
 
 function readClientCache() {
   try {
@@ -354,7 +385,7 @@ function saveClientCache() {
   if (!state.data || state.fromCache) return;
   try {
     const data = { ...state.data };
-    if (data.cliSync) data.cliSync = { harness: data.cliSync.harness || null, workBuddy: data.cliSync.workBuddy || null };
+    if (data.cliSync) data.cliSync = { harness: data.cliSync.harness || null, ccSwitch: data.cliSync.ccSwitch || null, workBuddy: data.cliSync.workBuddy || null };
     localStorage.setItem(CLIENT_CACHE_KEY, JSON.stringify({ savedAt: Date.now(), data, logs: state.logs, overview: state.overview }));
   } catch {}
 }
@@ -563,6 +594,7 @@ $('#sourceAttributionForm').addEventListener('submit', async event => {
 
 function render() {
   if (!state.data) return;
+  renderWorkBuddyUsage(state.data.workBuddyUsage);
   renderSourceAttribution();
   const { aggregate, stations, settings } = state.data;
   const active = stations.filter((station) => !station.disabled);
@@ -582,6 +614,8 @@ function render() {
   $('#stationAlertBadge').setAttribute('aria-label', `${warningCount} 个中转站额度警告`);
   $('#stationAlertBadge').title = `${warningCount} 个中转站额度偏低`;
   $('#alertSettingState').textContent = settings.balanceAlerts?.enabled === false ? '已关闭' : warningCount ? `${warningCount} 项警告` : '已开启';
+  $('#ccSwitchMonitoring').checked = settings.ccSwitchMonitoring !== false;
+  $('#ccSwitchMonitoringState').textContent = settings.ccSwitchMonitoring === false ? '已关闭' : '已开启';
   $('#modelSummary').textContent = `${aggregate.modelCount} 个模型可用`;
   $('#usageStatusSummary').textContent = `${usageOnlineActive} / ${active.length} 正常`;
   $('#activeStations').textContent = `${onlineActive} / ${active.length}`;
@@ -600,8 +634,62 @@ function render() {
   scheduleClientCache();
 }
 
+function historyManagementButtons(station) {
+  return `<button class="text-button" type="button" data-action="export-history">导出历史消耗</button>
+    <button class="text-button" type="button" data-action="calibrate">历史消耗校准</button>
+    <button class="text-button" type="button" data-action="show-correction-history">校正记录</button>
+    ${station.ghost ? '<button class="text-button" type="button" data-action="edit">补充 URL / 转为普通中转</button>' : `<button class="text-button" type="button" data-action="toggle-disabled">${station.disabled ? '恢复监控' : '暂停监控'}</button>`}
+    <button class="text-button danger-text" type="button" data-action="delete">删除${MonitorChannels.isDeepSeekStation(station) ? '账号' : '站点'}</button>`;
+}
+
+function renderDeepSeekAccount(station) {
+  const name = escapeHtml(station.name);
+  const balance = station.balanceKnown ? money(station.balance, station.balanceUnit) : '--';
+  const known = balance !== '--';
+  const status = station.disabled ? '监控已暂停' : `模型接口${modelStatusLabel(station)} · 余额查询${usageStatusLabel(station)}`;
+  const balanceLabel = known && (station.disabled || station.usageStatus !== 'online') ? '上次余额' : '账户余额';
+  const updated = station.balanceUpdatedAt ? new Date(station.balanceUpdatedAt).toLocaleString('zh-CN') : '';
+  const totals = station.historyQuotaByUnit || {};
+  const spend = Object.keys(totals).length ? groupedMoney(totals) : money(station.totalSpend, station.balanceUnit);
+  const parts = station.tokenBreakdown || {};
+  const quota = QuotaPolicy.present(station);
+  const alert = stationAlert(station, quota);
+  const error = !station.disabled && humanizeError(station.usageError || station.lastError);
+  const plans = Array.isArray(station.usagePlans) ? station.usagePlans : [];
+  const proxy = `${window.location.origin}/api/stations/${encodeURIComponent(station.id)}/proxy/v1`;
+  return `<article class="deepseek-account" data-station-id="${escapeHtml(station.id)}" aria-label="${name}">
+    <div class="official-account-meta"><p class="analytics-caption">${name} · ${status}</p>
+      ${station.disabled ? '' : `<button type="button" class="text-button" data-action="refresh" aria-label="刷新账号 ${name}">刷新账号</button>`}</div>
+    <div class="official-metrics">
+      <div><span>${balanceLabel}</span><strong>${known ? escapeHtml(balance) : '—'}</strong><small>${updated ? '更新于 ' + escapeHtml(updated) : '暂未获取更新时间'}</small></div>
+      <div><span>累计 Token</span><strong>${tokenCount(station.tokens)}</strong><small>${tokenCount(station.callCount)} 次调用</small></div>
+      <div><span>历史额度消耗</span><strong>${spend === '--' ? '—' : escapeHtml(spend)}</strong></div>
+    </div>
+    ${error ? `<p class="station-error">${escapeHtml(error)}</p>` : ''}
+    ${alert.active ? `<p class="balance-alert-reason">${escapeHtml(alert.reasons.join(' · '))}</p>` : ''}
+    ${plans.length ? `<details data-section="balances"><summary>余额明细</summary><dl class="status-list">${plans.map(plan => {
+      const unit = plan.unit || station.balanceUnit;
+      const values = [money(plan.remaining, unit), plan.used != null && '已用 ' + money(plan.used, unit),
+        plan.total != null && '总额 ' + money(plan.total, unit), plan.extra].filter(Boolean);
+      return `<div><dt>${escapeHtml(QuotaPolicy.planName(plan))}</dt><dd>${escapeHtml(values.join(' · '))}</dd></div>`;
+    }).join('')}</dl></details>` : ''}
+    <details data-section="account"><summary>用量明细与账号管理</summary>
+      <p class="analytics-caption">输入 ${tokenCount(parts.input)} · 输出 ${tokenCount(parts.output)} · 缓存读取 ${tokenCount(parts.cacheRead)} · 缓存写入 ${tokenCount(parts.cacheWrite)}</p>
+      ${station.historyAdjustment?.tokens ? `<p class="analytics-caption">调用日志合计 ${tokenCount(parts.total)} · 历史校正 ${signedTokens(station.historyAdjustment.tokens)} Token</p>` : ''}
+      ${renderQuota(quota, station)}
+      ${station.quotaConsumed != null ? `<p class="analytics-caption">当前额度已用 ${escapeHtml(money(station.quotaConsumed, station.balanceUnit))}</p>` : ''}
+      <p class="analytics-caption">${tokenCount(station.modelCount)} 个模型 · 客户端 Base URL <code>${escapeHtml(proxy)}</code></p>
+      <div class="official-account-actions"><button class="text-button" type="button" data-action="edit">编辑账号</button>
+        <button class="text-button" type="button" data-action="show-quota-history">额度消耗日志</button>
+        <button class="text-button" type="button" data-action="show-token-history">Token 消耗日志</button>${historyManagementButtons(station)}</div>
+    </details>
+  </article>`;
+}
+
 function renderStations(stations) {
   window.WebWorkbench?.beforeStations();
+  const cardRank = station => station.ghost ? 2 : station.disabled ? 1 : 0;
+  const orderedStations = [...stations].sort((a, b) => cardRank(a) - cardRank(b));
   const renderCard = station => {
     const quota = QuotaPolicy.present(station);
     const alert = stationAlert(station, quota);
@@ -630,17 +718,13 @@ function renderStations(stations) {
       <div class="station-history-links"><button class="text-button" type="button" data-action="show-quota-history">额度消耗日志 →</button><button class="text-button" type="button" data-action="show-token-history">Token 消耗日志 →</button></div>
       <div class="station-footer"><span>当前额度已用 <strong>${money(station.quotaConsumed, station.balanceUnit)}</strong></span><span>${station.modelCount || 0} 个模型 · ${tokenCount(station.callCount || 0)} 条调用</span></div>${planDetails}${station.ghost ? '' : `<div class="station-proxy" title="将此地址填入客户端的 Base URL">客户端 Base URL <code>${escapeHtml(proxyUrl)}</code></div>`}${disabled ? '' : error}
       <details class="station-history-menu"><summary title="更多站点设置">更多设置</summary>
-        <button class="text-button" type="button" data-action="export-history">导出历史消耗</button>
-        <button class="text-button" type="button" data-action="calibrate">历史消耗校准</button>
-        <button class="text-button" type="button" data-action="show-correction-history">校正记录</button>
-        ${station.ghost ? '<button class="text-button" type="button" data-action="edit">补充 URL / 转为普通中转</button>' : `<button class="text-button" type="button" data-action="toggle-disabled">${disabled ? '恢复监控' : '暂停监控'}</button>`}
-        <button class="text-button danger-text" type="button" data-action="delete">删除站点</button>
+        ${historyManagementButtons(station)}
       </details>
     </article>`;
   };
-  $('#officialStationGrid').innerHTML = stations.filter(MonitorChannels.isOfficialStation).map(renderCard).join('') || '<p class="analytics-caption">还没有连接 DeepSeek 官方 API 账号。</p>';
-  $('#stationGrid').innerHTML = stations.filter(station => !MonitorChannels.isOfficialStation(station)).map(renderCard).join('') || '<div class="empty-row empty-stations">还没有中转站。<button class="text-button" type="button" data-action="import">从 CC Switch 导入</button>或点击「添加中转站」开始。</div>';
-  window.WebWorkbench?.afterStations(stations);
+  $('#officialStationGrid').innerHTML = orderedStations.filter(MonitorChannels.isDeepSeekStation).map(renderDeepSeekAccount).join('') || '<p class="analytics-caption">还没有连接 DeepSeek 官方 API 账号。</p>';
+  $('#stationGrid').innerHTML = orderedStations.filter(station => !MonitorChannels.isOfficialStation(station)).map(renderCard).join('') || '<div class="empty-row empty-stations">还没有中转站。<button class="text-button" type="button" data-action="import">从 CC Switch 导入</button>或点击「添加中转站」开始。</div>';
+  window.WebWorkbench?.afterStations(orderedStations);
 }
 
 function renderQuota(quota, station) {
@@ -673,8 +757,7 @@ function renderLogs(logs, summary = {}) {
   state.logIndex = new Map(logs.map((log) => [String(log.id), log]));
   $('#logUsage').textContent = groupedMoney(summary.usageByUnit, summary.usage);
   $('#logRpm').textContent = tokenCount(summary.requestCount ?? summary.count ?? 0);
-  $('#logTpm').textContent = compact(summary.tokenCount ?? summary.tpm ?? 0);
-  $('#logTpm').title = tokenCount(summary.tokenCount ?? 0);
+  $('#logTpm').textContent = tokenCount(summary.tokenCount ?? summary.tpm ?? 0);
   $('#logPricingStatus').textContent = [summary.pricing?.updatedAt ? `models.dev · ${new Date(summary.pricing.updatedAt).toLocaleString('zh-CN')}` : '模型参考价格／站点回退价格', summary.pricing?.error || '', summary.unpricedCount ? `${summary.unpricedCount} 条缺少价格` : ''].filter(Boolean).join(' · ');
   const harness = state.data?.cliSync?.harness;
   const hint = $('.log-hint');
@@ -686,6 +769,16 @@ function renderLogs(logs, summary = {}) {
     const status = { missing: '未找到会话目录', error: '目录读取失败', partial: `${wb.scanned} 条，部分记录未读取`, online: `${wb.scanned} 条` };
     hint.textContent += ` / WorkBuddy（${status[wb.status] || '未知'}）`;
   }
+  const routing = state.data?.cliSync?.ccSwitch;
+  const routeStatus = $('#ccSwitchRouteStatus');
+  routeStatus.textContent = state.data?.settings?.ccSwitchMonitoring === false ? 'CC Switch · 监听已关闭'
+    : routing?.status === 'waiting' ? 'CC Switch · 正在连接监听'
+    : routing?.status === 'online'
+    ? `CC Switch · 每 3 秒监听 · ${routing.recordCount || 0} 条路由记录${routing.lastProvider ? ` · 最近：${routing.lastProvider}` : ''}`
+    : routing?.status === 'error' ? 'CC Switch · 读取失败，正在重试'
+    : routing?.status === 'unsupported' ? 'CC Switch · 当前版本无可用路由日志'
+    : 'CC Switch · 未发现路由数据库';
+  routeStatus.title = routing?.warnings?.join('；') || '记录 Codex 每次请求实际使用的中转站；请在 CC Switch 开启 Codex 路由及请求用量记录';
   const selectedSource = $('#logSourceFilter').value;
   $('#logSourceFilter').querySelectorAll('option:not(:first-child)').forEach((option) => option.remove());
   const sourceOptions = [...new Set([...state.data?.stations?.map(station => station.name) || [], ...state.logs.sources || [], ...logs.map(log => log.source)].filter(Boolean))].sort();
@@ -949,7 +1042,7 @@ function setModal(open, station) {
   $('#stationModal').hidden = !open;
   if (!open) return;
   window.WebWorkbench?.prepareStationForm();
-  $('#modalTitle').textContent = station ? '编辑中转站' : '添加中转站';
+  $('#modalTitle').textContent = station ? (MonitorChannels.isDeepSeekStation(station) ? '编辑 DeepSeek 官方账号' : '编辑中转站') : '添加中转站';
   $('#stationId').value = station?.id || '';
   $('#stationName').value = station?.name || '';
   $('#stationTokenName').value = station?.tokenName || '';
@@ -1027,7 +1120,8 @@ function showLogDetail(log) {
     ['估算金额', `${DashboardFormat.money(log.cost, log.costUnit, 6)}${log.costSource === 'estimated' ? '（参考估算）' : ''}`],
     ['计价来源', log.pricingSource === 'models.dev' ? `models.dev · ${log.pricingModel}` : log.pricingSource === 'unavailable' ? '未匹配价格' : log.costSource === 'manual' ? '历史校准' : '站点回退价格'],
     ['首字 / 耗时', `${log.ttft === null ? '--' : `${log.ttft}s`} / ${log.duration === null ? '--' : `${log.duration}s`}`],
-    ['数据来源', log.dataSource || '--'], ['说明', log.detail], ['原始来源', log.originalSource || log.source]
+    ['数据来源', log.dataSource || '--'], ['说明', log.detail], ['原始来源', log.originalSource || log.source],
+    ...(log.sourceType === 'cc-switch' ? [['路由请求 ID', log.requestId], ['上游供应商 ID', log.providerId], ['请求模型', log.requestModel || log.model]] : [])
   ];
   $('#logDetailList').innerHTML = rows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('');
   window.WebWorkbench?.groupLogDetail();
@@ -1330,6 +1424,19 @@ $('#confirmCcSwitchImport').addEventListener('click', async () => {
   } catch (error) { showToast(error.message, 'error'); }
 });
 $('#refreshSelect').addEventListener('change', async (event) => { const minutes = Number(event.target.value); try { state.data = await request('/api/settings', { method: 'PATCH', body: JSON.stringify({ refreshMinutes: minutes }) }); startTimer(minutes); render(); showToast(`自动刷新已调整为 ${minutes === 60 ? '每 1 小时' : `每 ${minutes} 分钟`}`); } catch (error) { showToast(error.message, 'error'); } });
+$('#ccSwitchMonitoring').addEventListener('change', async event => {
+  const control = event.target;
+  const enabled = control.checked;
+  control.disabled = true;
+  try {
+    state.data = await request('/api/settings', { method: 'PATCH', body: JSON.stringify({ ccSwitchMonitoring: enabled }) });
+    render();
+    showToast(enabled ? 'CC Switch 监听已开启' : 'CC Switch 监听已关闭');
+  } catch (error) {
+    control.checked = state.data?.settings?.ccSwitchMonitoring !== false;
+    showToast(error.message, 'error');
+  } finally { control.disabled = false; }
+});
 async function searchLogs(event, keepPage = false) {
   if (!keepPage) logPage = 1;
   const requestId = ++logRequestId;
@@ -1379,7 +1486,7 @@ $('#callsBody').addEventListener('click', (event) => { const button = event.targ
 $('#closeLogDetail').addEventListener('click', () => setLogDetail(false));
 $('#cancelLogDetail').addEventListener('click', () => setLogDetail(false));
 $('#logDetailModal').addEventListener('click', (event) => { if (event.target.id === 'logDetailModal') setLogDetail(false); });
-$$('.station-grid').forEach(grid => grid.addEventListener('click', async (event) => {
+$$('#stationGrid, #officialStationGrid').forEach(grid => grid.addEventListener('click', async (event) => {
   const action = event.target.closest('[data-action]')?.dataset.action;
   if (!action) return;
   if (action === 'import') return openCcSwitchImport();
@@ -1484,7 +1591,7 @@ function updateCalibrationPreview() {
   const deltaTokens = tokens - Number(calibrationStation.tokens || 0);
   $('#calibrationDelta').textContent = `${delta >= 0 ? '+' : ''}${money(delta, $('#calibrationUnit').value)} · ${signedTokens(deltaTokens)} Tokens`;
 }
-$$('.station-grid').forEach(grid => grid.addEventListener('click', event => {
+$$('#stationGrid, #officialStationGrid').forEach(grid => grid.addEventListener('click', event => {
   if (event.target.closest('[data-action]')?.dataset.action !== 'calibrate') return;
   const station = findStation(event.target.closest('[data-station-id]')?.dataset.stationId);
   if (!station) return;

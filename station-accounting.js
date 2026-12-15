@@ -20,7 +20,7 @@ function tokenBreakdown(call = {}) {
   return { input, output, cacheRead, cacheWrite, cache: cacheRead + cacheWrite, total: input + output + cacheRead + cacheWrite };
 }
 function breakdownEstimated(call = {}) {
-  return !['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
+  return call.breakdownEstimated === true || !['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
     .some(key => call[key] !== null && call[key] !== undefined && call[key] !== '') && Number(call.tokens) > 0;
 }
 function logBreakdown(station) {

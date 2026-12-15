@@ -14,6 +14,7 @@ class UsageStore {
     try {
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS cli_file_cache (kind TEXT NOT NULL, path TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(kind,path));
         CREATE TABLE IF NOT EXISTS logs (
           key TEXT PRIMARY KEY, station_id TEXT, position INTEGER NOT NULL, import_key TEXT UNIQUE,
           timestamp REAL, source TEXT, app TEXT, model TEXT, source_type TEXT, stream INTEGER,
@@ -46,11 +47,11 @@ class UsageStore {
         const backup = path.join(dataDir, `stations.pre-sqlite-${Date.now()}.json`);
         fs.writeFileSync(backup, original, { flag: 'wx' });
         const state = normalize(JSON.parse(original.toString('utf8')));
+        state.cliCalls ||= [];
         state.cliImportedKeys ||= [];
         state.quotaSnapshots ||= {};
         state.quotaConsumptionLogs ||= [];
         state.historyCorrections ||= [];
-        this.db.exec('DELETE FROM logs; DELETE FROM imported_keys;');
         this.save(state);
         const restored = this.load();
         restored.quotaConsumptionLogs = this.quotaConsumptionLogs();
@@ -67,7 +68,7 @@ class UsageStore {
     const metadata = { ...state, stations: state.stations.map(({ calls, ...station }) => station) };
     delete metadata.cliCalls; delete metadata.cliImportedKeys;
     delete metadata.quotaConsumptionLogs; delete metadata.quotaSnapshots;
-    delete metadata.historyCorrections;
+    delete metadata.historyCorrections; delete metadata.cliFileCache;
     const quotaLogs = state.quotaConsumptionLogs || [];
     const quotaSnapshots = state.quotaSnapshots || this.quotaSnapshots();
     const entries = [];
@@ -79,13 +80,21 @@ class UsageStore {
     });
     for (const station of state.stations) append(station.calls, station);
     append(state.cliCalls, null);
-    const existing = new Map(this.db.prepare('SELECT key,payload,position,station_id,source,app,model FROM logs').all().map(row => [row.key, row]));
     const upsert = this.db.prepare(`INSERT INTO logs VALUES (?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(key) DO UPDATE SET station_id=excluded.station_id, position=excluded.position,
       import_key=excluded.import_key,timestamp=excluded.timestamp,source=excluded.source,app=excluded.app,
       model=excluded.model,source_type=excluded.source_type,stream=excluded.stream,payload=excluded.payload`);
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const revision = this.revision();
+      if ((state._storeRevision ?? 0) !== revision) {
+        const error = new Error('数据已被其他实例更新，请重试');
+        error.code = 'STATE_CONFLICT';
+        throw error;
+      }
+      const existing = new Map(this.db.prepare('SELECT key,payload,position,station_id,source,app,model FROM logs').all().map(row => [row.key, row]));
+      let nextPosition = 0;
+      for (const row of existing.values()) nextPosition = Math.max(nextPosition, row.position + 1);
       // Moving a call changes its owner-prefixed key. Remove stale keys before
       // reinserting, inside the same transaction, to preserve unique import keys.
       const incomingKeys = new Set(entries.map(entry => entry.key));
@@ -95,8 +104,10 @@ class UsageStore {
         const { key, owner, index, call, view } = entry;
         const payload = JSON.stringify(call);
         const old = existing.get(key); existing.delete(key);
-        if (old?.payload === payload && old.position === index && old.source === view.source && old.app === view.sourceApp && old.model === view.model) continue;
-        upsert.run(key, owner, index, call.importKey || null, Number.isFinite(Date.parse(view.timestamp)) ? Date.parse(view.timestamp) : null,
+        if (old?.payload === payload && old.source === view.source && old.app === view.sourceApp && old.model === view.model) continue;
+        // Position is stable insertion order, not the current array index. A new
+        // call must not rewrite every older row in the station.
+        upsert.run(key, owner, old?.position ?? nextPosition++, call.importKey || null, Number.isFinite(Date.parse(view.timestamp)) ? Date.parse(view.timestamp) : null,
           view.source, view.sourceApp, view.model, view.sourceType, view.stream == null ? null : Number(view.stream), payload);
       }
       for (const key of existing.keys()) remove.run(key);
@@ -121,14 +132,71 @@ class UsageStore {
           saveSnapshot.run(stationId, Number(snapshot.balance), snapshot.unit, Date.parse(snapshot.observedAt), JSON.stringify(snapshot));
         }
       }
+      if (state._cacheLoaded !== false) {
+        const cacheRows = this.db.prepare('SELECT kind,path,payload FROM cli_file_cache').all();
+        const caches = state.cliFileCache || {};
+        const priorCache = new Map(cacheRows.map(row => [JSON.stringify([row.kind, row.path]), row.payload]));
+        const saveCache = this.db.prepare('INSERT INTO cli_file_cache VALUES (?,?,?) ON CONFLICT(kind,path) DO UPDATE SET payload=excluded.payload');
+        for (const [kind, files] of Object.entries(caches)) for (const [file, value] of Object.entries(files)) {
+          const key = JSON.stringify([kind, file]), payload = JSON.stringify(value);
+          if (priorCache.get(key) !== payload) saveCache.run(kind, file, payload);
+          priorCache.delete(key);
+        }
+        for (const key of priorCache.keys()) this.db.prepare('DELETE FROM cli_file_cache WHERE kind=? AND path=?').run(...JSON.parse(key));
+      }
+      // Remember whether the legacy state had a cache, to preserve migration
+      // round-trips even for databases created from older minimal JSON fixtures.
+      if (state.cliFileCache !== undefined) metadata.cliFileCache = Object.fromEntries(Object.keys(state.cliFileCache).map(kind => [kind, {}]));
       this.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?, ?)').run('state', JSON.stringify(metadata));
+      this.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?, ?)').run('revision', String(revision + 1));
       this.db.exec('COMMIT');
+      Object.defineProperty(state, '_storeRevision', { value: revision + 1, writable: true, configurable: true });
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   metadata() { return JSON.parse(this.db.prepare("SELECT value FROM metadata WHERE key='state'").get().value); }
-  load() {
+  revision() { return Number(this.db.prepare("SELECT value FROM metadata WHERE key='revision'").get()?.value || 0); }
+  backupBeforeUsageRepair(version = 'repair-v2') {
+    const key = `usage-${version}-backup`;
+    const existing = this.db.prepare('SELECT value FROM metadata WHERE key=?').get(key);
+    if (existing) return JSON.parse(existing.value).path;
+    const directory = path.join(this.dataDir, 'backups');
+    fs.mkdirSync(directory, { recursive: true });
+    const file = path.join(directory, `usage-before-${version}-${Date.now()}-${crypto.randomUUID()}.db`);
+    // SQLite creates a consistent snapshot including committed WAL contents.
+    this.db.prepare('VACUUM INTO ?').run(file);
+    this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run(key, JSON.stringify({ path: file, createdAt: new Date().toISOString() }));
+    return file;
+  }
+  fileCache() {
+    const cache = this.metadata().cliFileCache || {};
+    for (const row of this.db.prepare('SELECT * FROM cli_file_cache').all()) {
+      cache[row.kind] ||= {};
+      cache[row.kind][row.path] = JSON.parse(row.payload);
+    }
+    return cache;
+  }
+  load({ includeFileCache = true } = {}) {
+    this.db.exec('BEGIN');
+    try {
+      const state = this.loadSnapshot(includeFileCache);
+      this.db.exec('COMMIT');
+      return state;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  loadSnapshot(includeFileCache) {
     const state = this.metadata();
+    Object.defineProperty(state, '_storeRevision', { value: this.revision(), writable: true, configurable: true });
+    const hasLegacyCache = Object.values(state.cliFileCache || {}).some(files => Object.keys(files).length);
+    const cacheLoaded = includeFileCache || hasLegacyCache;
+    Object.defineProperty(state, '_cacheLoaded', { value: cacheLoaded, writable: true });
+    if (cacheLoaded) {
+      for (const row of this.db.prepare('SELECT * FROM cli_file_cache').all()) {
+        state.cliFileCache ||= {};
+        state.cliFileCache[row.kind] ||= {};
+        state.cliFileCache[row.kind][row.path] = JSON.parse(row.payload);
+      }
+    }
     const stations = new Map(state.stations.map(station => { station.calls = []; return [station.id, station]; }));
     state.cliCalls = [];
     for (const row of this.db.prepare('SELECT station_id,payload FROM logs ORDER BY position,key').all()) {

@@ -63,6 +63,7 @@ function renderBall(summary) {
   const labelEl = document.getElementById('ballLabel');
   const badgeEl = document.getElementById('ballBadge');
   const ring = document.getElementById('ringProgress');
+  ball.setAttribute('aria-label', 'Token Watch 悬浮球');
   ball.classList.remove('state-ok', 'state-warn', 'state-error', 'state-offline', 'state-syncing');
   if (!summary || !summary.ok) {
     ball.classList.add('state-offline');
@@ -261,34 +262,34 @@ function renderIsland(summary, stale = false) {
 
 function renderOfficial(summary) {
   const byId = id => document.getElementById(id);
-  const accounts = (summary.ok ? summary : summary.cached)?.accounts || [];
-  const codex = accounts[0];
-  const status = summary.loading ? '正在读取官方账号…' : !summary.ok ? '后台未连接' + (accounts.length ? ' · 上次数据' : '') : '官方账号';
-  const tone = !summary.ok ? 'offline' : accounts.some(a => a.state !== 'ok') ? 'warn' : 'ok';
+  const account = summary.account;
+  const status = summary.loading ? '正在读取官方账号…' : !summary.ok ? '后台未连接' + (summary.stale ? ' · 上次数据' : '') : '官方账号';
+  const tone = !summary.ok ? 'offline' : account.state === 'ok' ? 'ok' : 'warn';
   if (view === 'ball') {
-    byId('ball').className = 'ball state-' + tone;
-    byId('ballValue').textContent = codex?.value ?? '—';
-    const deepseek = accounts.find(a => a.provider === 'deepseek');
-    byId('ballLabel').textContent = !summary.ok ? (summary.loading ? '读取中' : '离线') : deepseek
-      ? 'DS ' + deepseek.value + (deepseek.state === 'unknown' ? '*' : '') : '剩余额度';
+    const ball = byId('ball');
+    const value = account.compactValue || account.value;
+    ball.className = 'ball state-' + tone;
+    byId('ballAccountName').textContent = account.provider === 'deepseek' ? 'DeepSeek' : account.name;
+    byId('ballValue').textContent = value;
+    byId('ballValue').classList.toggle('long-value', value.length > 4);
     byId('ballBadge').hidden = true;
-    byId('ringProgress').style.strokeDashoffset = String(264 * (1 - (codex?.percent ?? 0) / 100));
-    byId('ball').title = [status, ...accounts.map(a => a.name + ' ' + a.value + ' · ' + a.label)].join('\n');
+    byId('ringProgress').style.strokeDashoffset = String(264 * (1 - (account.percent ?? 0) / 100));
+    ball.title = [account.name, account.value, account.label, !summary.ok && status].filter(Boolean).join(' · ');
+    ball.setAttribute('aria-label', ball.title);
     setBallState(tone);
     return;
   }
   const island = view === 'island';
   const prefix = island ? 'island' : 'panel';
   byId(prefix + 'Service').textContent = status;
-  byId(prefix + 'StationCount').textContent = accounts.length ? accounts.length + ' 个' : '';
+  byId(prefix + 'StationCount').textContent = '';
   byId(prefix + 'Hint').textContent = '';
   byId(prefix + 'Dot').className = (island ? 'island-status-dot ' : 'panel-dot ') + (tone === 'offline' ? 'error' : tone);
   const list = byId(island ? 'islandStations' : 'stationList');
-  list.innerHTML = accounts.map(a => `<li class="official-account-row"><strong>${escapeHtml(a.name)}</strong><b>${escapeHtml(a.value)}</b><small>${a.details.map(escapeHtml).join('<br>')}</small></li>`).join('')
-    || `<li class="station-empty">${escapeHtml(status)}</li>`;
+  list.innerHTML = `<li class="official-account-row"><strong>${escapeHtml(account.name)}</strong><b>${escapeHtml(account.value)}</b><small>${account.details.map(escapeHtml).join('<br>')}</small></li>`;
   if (island) {
-    byId('islandPreview').innerHTML = accounts.slice(0, 2).map(a => `<span class="official-preview"><small>${escapeHtml(a.provider === 'codex' ? 'Codex' : 'DeepSeek')}</small><strong>${escapeHtml(a.value)}</strong></span>`).join('') || escapeHtml(status);
-    byId('islandMore').textContent = accounts.length > 2 ? '+' + (accounts.length - 2) : '';
+    byId('islandPreview').innerHTML = `<span class="official-preview"><small>${escapeHtml(account.name)}</small><strong>${escapeHtml(account.value)}</strong></span>`;
+    byId('islandMore').textContent = '';
   }
 }
 

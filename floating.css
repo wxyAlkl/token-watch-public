@@ -155,8 +155,12 @@ body[data-island-mode="tucked"] .island-compact { visibility: visible; pointer-e
 .ring-progress { fill: none; stroke: var(--mint); stroke-width: 4; stroke-linecap: round; stroke-dasharray: 264; stroke-dashoffset: 264; transition: stroke-dashoffset 0.5s ease, stroke 0.3s ease; }
 
 .ball-core { position: relative; display: grid; place-items: center; gap: 2px; }
-#ballAccountName { display: none; font-size: 8px; line-height: 1; color: var(--muted); }
+#ballAccountName { display: none; font-size: 9px; line-height: 1; color: var(--muted); }
 body[data-channel="official"] #ballAccountName { display: block; }
+body[data-channel="official"] #ballLabel { display: none; }
+body[data-channel="official"] .ball-core { gap: 3px; }
+body[data-channel="official"] #ballValue { font-size: 18px; }
+body[data-channel="official"] #ballValue.long-value { font-size: 13px; }
 .ball-core strong { font-family: "Bahnschrift", "Segoe UI", sans-serif; font-size: 17px; font-weight: 600; letter-spacing: -0.5px; line-height: 1; font-variant-numeric: tabular-nums; }
 .ball-core span { font-size: 8px; color: var(--muted); letter-spacing: 0.1px; line-height: 1.15; }
 
@@ -180,8 +184,9 @@ body[data-channel="official"] :is(.panel-status, .panel-balance, .island-summary
 .channel-switch { margin: 0 auto 0 10px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 6px; color: var(--text); background: transparent; cursor: pointer; font: inherit; }
 .official-account-row { list-style: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; padding: 10px; border-radius: 9px; background: #ffffff0a; font-size: 12px; }
 .official-account-row small { grid-column: 1 / -1; color: var(--muted); line-height: 1.5; }
-.official-preview { min-width: 0; display: grid; line-height: 1.3; text-align: center; }
-.official-preview small { font-size: 9px; }
+.official-preview { min-width: 0; display: flex; align-items: baseline; gap: 8px; line-height: 1.3; }
+.official-preview small { font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.official-preview strong { flex-shrink: 0; }
 
 .ball.state-ok .ring-progress { stroke: var(--mint); }
 .ball.state-warn .ring-progress { stroke: var(--amber); }

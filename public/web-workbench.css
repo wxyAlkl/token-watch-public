@@ -43,6 +43,7 @@ body[data-runtime="web"] {
   .select-wrap { position: relative; width: auto; top: auto; right: auto; margin: 0; }
   .select-wrap select { color: var(--ink); background: #f8fafc; border: 1px solid var(--line); border-radius: 8px; height: 38px; font-size: 12px; }
   .runtime-alert-button { width: 100%; margin: 10px 0 0; padding: 8px; border: 1px solid var(--line); color: var(--ink); font-size: 12px; border-radius: 8px; }
+  .cc-switch-toggle { margin: 12px 0 4px; color: var(--ink); }
   #alertSettingState { color: var(--muted); font-size: 11px; }
   .heading-signal { min-width: 0; margin: 18px 0 12px; padding: 12px; border-radius: 10px; gap: 10px; }
   .heading-signal small { font-size: 11px; }

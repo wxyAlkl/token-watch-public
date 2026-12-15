@@ -4,7 +4,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function() {
   function compact(value) {
     const n = Number(value || 0);
-    const units = ['', 'K', 'M', 'G', 'T', 'P'];
+    const units = ['', 'K', 'M', 'B', 'T', 'Q'];
     const index = Math.min(5, Math.max(0, Math.floor(Math.log10(Math.max(1, Math.abs(n))) / 3)));
     return `${Math.trunc(n / 1000 ** index).toLocaleString('en-US')}${units[index]}`;
   }

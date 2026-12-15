@@ -9,8 +9,8 @@ const { compact, money } = require('../public/dashboard-format');
 const { present } = require('../public/quota-policy');
 const { createServer } = require('../server');
 
-test('dashboard formats exact currencies and integer K/M/G/T/P abbreviations', () => {
-  for (const [n, expected] of [[0, '0'], [999, '999'], [1000, '1K'], [999999, '999K'], [123456789, '123M'], [1e9, '1G'], [1e12, '1T'], [1e15, '1P']]) assert.equal(compact(n), expected);
+test('dashboard formats exact currencies and integer K/M/B/T/Q abbreviations', () => {
+  for (const [n, expected] of [[0, '0'], [999, '999'], [1000, '1K'], [999999, '999K'], [123456789, '123M'], [999999999, '999M'], [1e9, '1B'], [8259296690, '8B'], [1e12, '1T'], [1e15, '1Q']]) assert.equal(compact(n), expected);
   assert.equal(money(1234.5, 'USD'), '$ 1,234.50');
   assert.equal(money(12, 'CNY'), '¥ 12.00');
   assert.equal(money(null, 'USD'), '--');
@@ -29,14 +29,14 @@ test('overview aggregates calendar days, real token buckets and weighted cache-h
   assert.equal(result.trend.length, 7);
   assert.equal(result.trend[5].requests, 2);
   assert.equal(result.trend[5].cacheHitRate, 50);
-  assert.equal(result.trend[6].cacheCreation, 4);
+  assert.equal(result.trend[6].cacheCreation, 0);
   assert.equal(result.trend[0].cacheHitRate, null);
-  assert.equal(result.requests, 3);
-  assert.equal(result.tokens, 304);
+  assert.equal(result.requests, 2);
+  assert.equal(result.tokens, 200);
   const model = result.models.find(model => model.model === 'model-A');
-  assert.deepEqual(model.actualCostByUnit, { CNY: 2 });
-  assert.deepEqual(model.estimatedCostByUnit, { USD: 1 });
-  assert.deepEqual(result.models.find(model => model.model === 'CLI model').actualCostByUnit, {});
+  assert.equal('actualCostByUnit' in model, false);
+  assert.equal('estimatedCostByUnit' in model, false);
+  assert.equal(result.models.some(model => model.model === 'CLI model'), false);
   assert.throws(() => overviewStats(state, { days: 8 }), /范围/);
   assert.throws(() => overviewStats(state, { timeZone: 'invalid' }), /时区/);
 });
@@ -47,7 +47,7 @@ test('overview handles empty data, zero usage, fallback totals, and missing date
   assert.equal(empty.models.length, 0);
   assert.equal(empty.tokens, 0);
   assert.ok(empty.trend.every(bucket => bucket.cacheHitRate === null));
-  const result = overviewStats({ cliCalls: [{ timestamp: '2026-10-25T00:00:00Z', inputTokens: 10, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40 }, { model: 'Missing date', tokens: 100 }] }, { now: new Date('2026-10-25T12:00:00Z') });
+  const result = overviewStats({ stations: [{ calls: [{ timestamp: '2026-10-25T00:00:00Z', inputTokens: 10, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40 }, { model: 'Missing date', tokens: 100 }] }] }, { now: new Date('2026-10-25T12:00:00Z') });
   assert.equal(result.tokens, 100);
   assert.equal(result.requests, 1);
   assert.equal(result.models[0].model, '未知模型');

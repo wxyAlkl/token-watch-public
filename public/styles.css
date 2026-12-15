@@ -158,17 +158,21 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .overview-charts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 22px; align-items: start; }
 .analytics-panel { min-width: 0; padding: 18px 0; border-top: 1px solid #dce3ec; border-bottom: 1px solid #dce3ec; }
 .analytics-panel h2 { margin: 0; font-size: 14px; letter-spacing: 0; }
-.codex-account { margin-top: 18px; }
 .official-overview-link { display: inline-block; margin-top: 12px; }
-[data-page="official"] .codex-account { margin: 0 0 20px; }
-.codex-account .analytics-caption { margin: 4px 0 0; }
-.codex-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 16px; }
-.codex-metrics > div { display: grid; align-content: start; gap: 5px; margin-top: 14px; border-left: 3px solid var(--line); padding-left: 12px; }
-.codex-metrics span, .codex-metrics small, .codex-account summary { color: var(--muted); font-size: 12px; }
-.codex-metrics strong { font-size: 22px; color: var(--ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.codex-account details { margin-top: 16px; }
-.codex-account summary { cursor: pointer; width: fit-content; }
-.codex-account .status-list { max-height: 220px; overflow: auto; margin-top: 10px; }
+[data-page="official"] .official-account { margin: 0 0 20px; }
+.official-account .analytics-caption { margin: 4px 0 0; }
+.official-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 16px; }
+.official-metrics > div { display: grid; align-content: start; gap: 5px; margin-top: 14px; border-left: 3px solid var(--line); padding-left: 12px; }
+.official-metrics span, .official-metrics small, .official-account summary { color: var(--muted); font-size: 12px; }
+.official-metrics strong { font-size: 22px; color: var(--ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.official-account details { margin-top: 16px; }
+.official-account summary { cursor: pointer; width: fit-content; }
+.official-account .status-list { max-height: 220px; overflow: auto; margin-top: 10px; }
+.deepseek-account + .deepseek-account { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; }
+.official-account-meta, .official-account-actions { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; }
+.deepseek-account .analytics-caption, .deepseek-account dd { overflow-wrap: anywhere; }
+.official-account-actions { margin-top: 8px; }
+.official-account-actions .danger-text { color: #c33943; }
 .analytics-caption { color: #8995a5; font-size: 11px; line-height: 1.5; }
 .analytics-panel .panel-heading { gap: 12px; min-height: 28px; }
 .model-distribution { display: grid; grid-template-columns: 152px minmax(0, 1fr); gap: 16px; align-items: center; min-height: 252px; }
@@ -196,6 +200,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .station-alert-badge svg { width: 17px; height: 17px; fill: #f6c94f; stroke: #513d07; stroke-width: 1.7px; }
 .runtime-alert-button { display: flex; align-items: center; gap: 7px; min-height: 36px; margin: 12px 12px 24px; padding: 7px 9px; color: #c4d0e3; background: transparent; border: 1px solid #304462; border-radius: 4px; text-align: left; font-size: 11px; }
 .runtime-alert-button svg { width: 15px; height: 15px; }
+.cc-switch-toggle { display: flex; align-items: center; gap: 7px; margin: 10px 12px 18px; font-size: 11px; cursor: pointer; }
+.cc-switch-toggle input { width: 17px; height: 17px; flex: 0 0 auto; accent-color: var(--blue); }
+.cc-switch-toggle small { margin-left: auto; font-size: 10px; white-space: nowrap; }
 #alertSettingState { margin-left: auto; color: #8fa2bf; font-size: 10px; }
 .alert-settings-modal { max-height: calc(100dvh - 40px); overflow-y: auto; }
 .alert-toggle { display: flex !important; align-items: center; gap: 9px !important; }

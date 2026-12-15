@@ -37,12 +37,18 @@ const { createServer } = require('../../server');
     page.on('pageerror', (error) => errors.push(error.message));
     // Preserve fixtures on initial load; API mutation and persistence still use the real server.
     await page.route('**/api/stations/refresh-all', async (route) => {
-      const result = await page.request.get(`http://127.0.0.1:${app.port}/api/stations`);
+      const result = await page.request.get(new URL('/api/stations', route.request().url()).href);
       await route.fulfill({ response: result });
     });
     await page.goto(`http://127.0.0.1:${app.port}/#stations`);
     await page.waitForLoadState('networkidle');
     const card = (id) => page.locator(`[data-station-id="${id}"]`);
+    const editQuota = async (id) => {
+      await card(id).locator('[data-action="edit"]').click();
+      const summary = page.locator('#stationForm details:not([open]):has(#stationQuotaMode) > summary');
+      if (await summary.count()) await summary.click();
+      await page.locator('#stationQuotaMode').waitFor({ state: 'visible' });
+    };
     assert.equal(await card('daily').getByRole('progressbar').getAttribute('aria-valuenow'), '75');
     assert.equal(await card('weekly').getByRole('progressbar').getAttribute('aria-valuenow'), '60');
     assert.equal(await card('prepaid').locator('.meter').count(), 0);
@@ -56,7 +62,7 @@ const { createServer } = require('../../server');
     fs.mkdirSync(output, { recursive: true });
     await page.screenshot({ path: path.join(output, 'stations-desktop.png'), fullPage: true });
 
-    await card('daily').locator('[data-action="edit"]').click();
+    await editQuota('daily');
     assert.equal(await page.locator('#stationQuotaMode').inputValue(), 'daily');
     assert.equal(await page.locator('#stationQuotaLimit').inputValue(), '20');
     await page.locator('#stationQuotaMode').selectOption('weekly');
@@ -68,7 +74,7 @@ const { createServer } = require('../../server');
     await page.reload();
     await page.waitForLoadState('networkidle');
     assert.equal(await card('daily').getByRole('progressbar').getAttribute('aria-valuenow'), '37.5');
-    await card('daily').locator('[data-action="edit"]').click();
+    await editQuota('daily');
     assert.equal(await page.locator('#stationQuotaMode').inputValue(), 'weekly');
     assert.equal(await page.locator('#stationQuotaLimit').inputValue(), '40');
     await page.locator('#stationQuotaMode').selectOption('prepaid');
@@ -79,22 +85,22 @@ const { createServer } = require('../../server');
     assert.equal(await card('daily').locator('.meter').count(), 0);
     assert.match(await card('daily').innerText(), /余额偏低/);
 
-    await card('plans').locator('[data-action="edit"]').click();
+    await editQuota('plans');
     assert.equal(await page.locator('#stationQuotaSource').inputValue(), 'plan:Daily');
     await page.locator('#stationQuotaSource').selectOption('account');
     await page.locator('#stationQuotaLimit').fill('200');
     await page.getByRole('button', { name: '保存站点', exact: false }).click();
     await page.locator('#stationModal').waitFor({ state: 'hidden' });
     assert.equal(await card('plans').getByRole('progressbar').getAttribute('aria-valuenow'), '50');
-    await card('lost').locator('[data-action="edit"]').click();
+    await editQuota('lost');
     assert.equal(await page.locator('#stationQuotaSource').inputValue(), 'plan:Expired');
-    assert.match(await page.locator('#stationQuotaSource').innerText(), /当前不可用/);
+    assert.match(await page.locator('#stationQuotaSource option:checked').textContent(), /当前不可用/);
     await page.locator('#cancelModal').click();
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: path.join(output, 'stations-mobile.png'), fullPage: true });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
-    await card('weekly').locator('[data-action="edit"]').click();
+    await editQuota('weekly');
     await page.screenshot({ path: path.join(output, 'settings-mobile.png') });
     assert.equal(await page.evaluate(() => {
       const bounds = document.querySelector('#stationModal .modal').getBoundingClientRect();
@@ -112,7 +118,7 @@ const { createServer } = require('../../server');
     await page.goto(`http://127.0.0.1:${desktopApp.port}/#stations`);
     await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('body').getAttribute('data-runtime'), 'desktop');
-    await card('weekly').locator('[data-action="edit"]').click();
+    await editQuota('weekly');
     assert.equal(await page.locator('#stationQuotaMode').inputValue(), 'weekly');
     await page.screenshot({ path: path.join(output, 'settings-desktop-runtime.png') });
     await page.locator('#cancelModal').click();

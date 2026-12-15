@@ -19,7 +19,7 @@ async function createWindow() {
       fs.rmSync(userStateFile, { force: true });
     }
   }
-  localServer = createServer({ dataDir, port: 0, pricingEnabled: true, harnessEnabled: true, workBuddyEnabled: true, sqliteEnabled: true });
+  localServer = createServer({ dataDir, port: 0, pricingEnabled: true, harnessEnabled: true, workBuddyEnabled: true, sqliteEnabled: true, ccSwitchEnabled: true });
   const port = await localServer.ready;
   window = new BrowserWindow({
     width: 1440,

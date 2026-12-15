@@ -17,10 +17,12 @@ const { buildHistoryExport } = require('./history-export');
 const sourceAttribution = require('./source-attribution');
 const modelPricing = require('./model-pricing');
 const stationAccounting = require('./station-accounting');
+const { normalizeUsage } = require('./usage-normalization');
 const { readHarnessUsage } = require('./harness-usage');
-const { readWorkBuddyUsage } = require('./workbuddy-usage');
+const { readWorkBuddyUsage, isWorkBuddyHistoryStation, workBuddyUsageSummary } = require('./workbuddy-usage');
 const { createAccountMonitor } = require('./codex-account');
 const { isOfficialStation } = require('./public/monitor-channels');
+const { ccSwitchDbPaths, readCcSwitchUsage, reconcileCodexRouting } = require('./cc-switch-usage');
 
 const PORT = Number(process.env.PORT || 4317);
 const ROOT = __dirname;
@@ -34,6 +36,7 @@ let sqlJsPromise;
 const stateWriteQueues = new Map();
 const usageStores = new Map();
 const syncStates = new Map();
+const cliSyncJobs = new Map();
 const DEFAULT_PRICING = { input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25 };
 
 function syncStateFor(dataDir) {
@@ -60,7 +63,7 @@ function ensureState(dataDir, empty = false) {
 }
 
 function readState(dataDir = DEFAULT_DATA_DIR) {
-  if (usageStores.has(path.resolve(dataDir))) return usageStores.get(path.resolve(dataDir)).load();
+  if (usageStores.has(path.resolve(dataDir))) return usageStores.get(path.resolve(dataDir)).load({ includeFileCache: false });
   return normalizeState(JSON.parse(fs.readFileSync(ensureState(dataDir), 'utf8')));
 }
 
@@ -76,10 +79,12 @@ function enqueueStateWrite(dataDir, mutation) {
   const key = path.resolve(dataDir);
   const previous = stateWriteQueues.get(key) || Promise.resolve();
   const next = previous.catch(() => {}).then(async () => {
-    const state = readState(dataDir);
-    const result = await mutation(state);
-    writeState(state, dataDir);
-    return result;
+    for (let attempt = 0; ; attempt++) {
+      const state = readState(dataDir);
+      const result = await mutation(state);
+      try { writeState(state, dataDir); return result; }
+      catch (error) { if (error.code !== 'STATE_CONFLICT' || attempt >= 2) throw error; }
+    }
   });
   stateWriteQueues.set(key, next);
   return next;
@@ -92,6 +97,7 @@ function normalizeState(state) {
   normalized.settings.refreshMinutes = [5, 10, 60].includes(Number(normalized.settings.refreshMinutes))
     ? Number(normalized.settings.refreshMinutes) : 5;
   normalized.settings.balanceAlerts = balanceAlerts.normalize(normalized.settings.balanceAlerts);
+  normalized.settings.ccSwitchMonitoring = normalized.settings.ccSwitchMonitoring !== false;
   normalized.stations = Array.isArray(normalized.stations) ? normalized.stations : [];
   normalized.stations = normalized.stations.map((station) => normalizeStationState(station));
   normalized.quotaConsumptionLogs = Array.isArray(normalized.quotaConsumptionLogs) ? normalized.quotaConsumptionLogs : [];
@@ -126,17 +132,6 @@ function normalizeStationState(station) {
     normalized.balanceLimit = null;
   }
   return normalized;
-}
-
-function ccSwitchDbPaths(override) {
-  if (override) return [override];
-  const home = process.env.USERPROFILE || os.homedir();
-  return [
-    process.env.CC_SWITCH_DB_PATH,
-    path.join(home, '.cc-switch', 'cc-switch.db'),
-    process.env.APPDATA && path.join(process.env.APPDATA, 'com.ccswitch.desktop', 'cc-switch.db'),
-    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'com.ccswitch.desktop', 'cc-switch.db')
-  ].filter(Boolean);
 }
 
 function cliPaths(overrides = {}) {
@@ -463,13 +458,10 @@ function sanitizeStation(station, state) {
 function aggregate(state) {
   const quotaByStation = quotaHistoryByStation(state);
   const stations = state.stations.map(station => ({ ...station, tokenBreakdown: stationTokenTotals(state, station) }));
-  const unmatchedForOverview = (state.cliCalls || []).filter(call => call.sourceType !== 'workbuddy');
-  const unmatchedTokens = stationAccounting.logBreakdown({ calls: unmatchedForOverview });
   const trend = Array(12).fill(0);
   const addTrend = (calls, now) => stationTrend({ calls }, now).forEach((value, index) => { trend[index] += value; });
   const trendNow = Date.now();
   stations.forEach((station) => addTrend(station.calls || [], trendNow));
-  addTrend(unmatchedForOverview, trendNow);
   const consumedFor = (station) => {
     if (station.spendSource !== 'remote') return null;
     if (station.balance === null || station.balance === undefined || station.balance === ''
@@ -517,7 +509,7 @@ function aggregate(state) {
     total.cacheRead += tokens.cacheRead; total.cacheWrite += tokens.cacheWrite;
     total.cache += tokens.cache; total.total += tokens.total;
     return total;
-  }, { ...unmatchedTokens });
+  }, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cache: 0, total: 0 });
   const historyAdjustment = { tokens: stations.reduce((sum, station) => sum + historyCalibration.ledgerSummary(state, station).tokens, 0) };
   return {
     stationCount: stations.length,
@@ -546,10 +538,12 @@ function publicState(state) {
     settings: state.settings,
     stations: state.stations.map(station => {
       const safe = sanitizeStation(station, state);
+      if (isWorkBuddyHistoryStation(station, state.sourceMappings)) safe.officialProvider = 'workbuddy';
       if (state._sqlite) delete safe.calls;
       return safe;
     }),
     aggregate: aggregate(state),
+    workBuddyUsage: workBuddyUsageSummary(state),
     sourceAttribution: sourceAttribution.attributionStatus(state),
     cliSync: state.cliSync || null
   };
@@ -569,6 +563,8 @@ function decorateCall(call, station, index, catalog) {
     stationId: station.id === 'cli' ? null : station.id,
     source: call.source || station.name,
     originalSource: call.originalSource || call.source || station.name,
+    ...(call.sourceType === 'cc-switch' ? { requestId: call.requestId, providerId: call.providerId,
+      responseId: call.responseId, sessionId: call.sessionId, requestModel: call.requestModel } : {}),
     token: call.token || station.tokenName || '本地代理',
     timestamp: call.timestamp || new Date(Date.now() - index * 7 * 60000).toISOString(),
     model: call.model === 'Codex CLI' && isCliUsage ? (station.cliModel || '未知模型') : (call.model || '未知模型'),
@@ -649,9 +645,10 @@ function publicLogs(state, url, catalog) {
   const usageByUnit = measuredLogs.reduce((groups, log) => {
     if (log.cost == null) return groups;
     const unit = log.costUnit || 'USD';
-    groups[unit] = Number(((groups[unit] || 0) + Number(log.cost || 0)).toFixed(6));
+    groups[unit] = (groups[unit] || 0) + Number(log.cost || 0);
     return groups;
   }, {});
+  for (const unit of Object.keys(usageByUnit)) usageByUnit[unit] = Number(usageByUnit[unit].toFixed(6));
   return {
     logs,
     sources,
@@ -1143,30 +1140,7 @@ function captureRemoteTokens(station, payload, profile) {
   station.remoteTokens = value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) : null;
 }
 
-function usageFromPayload(payload) {
-  const usage = payload?.usage || payload?.response?.usage || payload?.message?.usage || payload || {};
-  const promptDetails = usage.prompt_tokens_details || usage.promptTokensDetails || {};
-  const inputDetails = usage.input_tokens_details || usage.inputTokensDetails || {};
-  const numberValue = (...values) => {
-    const value = values.find((item) => item !== undefined && item !== null && item !== '');
-    const number = Number(value);
-    return Number.isFinite(number) ? Math.max(0, number) : 0;
-  };
-  const cacheReadTokens = numberValue(usage.cache_read_input_tokens, usage.cache_read_tokens, usage.cached_tokens,
-    promptDetails.cached_tokens, promptDetails.cachedTokens, inputDetails.cached_tokens, inputDetails.cachedTokens);
-  const cacheWriteTokens = numberValue(usage.cache_creation_input_tokens, usage.cache_creation_tokens, usage.cache_write_tokens,
-    promptDetails.cache_creation_tokens, promptDetails.cacheCreationTokens);
-  const hasPromptTokens = usage.prompt_tokens !== undefined && usage.prompt_tokens !== null;
-  const rawInputTokens = numberValue(usage.prompt_tokens, usage.input_tokens, usage.inputTokens);
-  const inputIncludesCache = hasPromptTokens && (promptDetails.cached_tokens !== undefined || promptDetails.cachedTokens !== undefined
-    || inputDetails.cached_tokens !== undefined || inputDetails.cachedTokens !== undefined);
-  const inputTokens = Math.max(0, rawInputTokens - (inputIncludesCache ? cacheReadTokens : 0));
-  const outputTokens = numberValue(usage.completion_tokens, usage.output_tokens, usage.outputTokens);
-  const rawTotalTokens = numberValue(usage.total_tokens, usage.totalTokens);
-  const componentTotal = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
-  const totalTokens = componentTotal || rawTotalTokens;
-  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens };
-}
+function usageFromPayload(payload) { return normalizeUsage(payload); }
 
 function usageCost(usage, station) {
   const pricing = normalizePricing(station.pricing);
@@ -1186,6 +1160,7 @@ function appendCall(station, call) {
   const endedAt = call.endedAt || Date.now();
   const record = {
     id: crypto.randomUUID(), source: station.name, token: station.tokenName || '本地代理',
+    breakdownEstimated: usage.breakdownEstimated,
     timestamp: new Date(call.startedAt || Date.now()).toISOString(), model: call.responseModel || call.model || '未知模型', stream: Boolean(call.stream),
     tokens: usage.totalTokens, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
     cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens,
@@ -1197,7 +1172,8 @@ function appendCall(station, call) {
     statusCode: call.statusCode, result: call.statusCode >= 200 && call.statusCode < 300 ? '成功' : '失败',
     detail: call.detail || '本地代理 · 实时记录', time: '刚刚'
   };
-  station.calls = [record, ...(station.calls || [])];
+  station.calls ||= [];
+  station.calls.push(record);
   station.tokens = Number(station.tokens || 0) + usage.totalTokens;
   return record;
 }
@@ -1219,26 +1195,11 @@ function mergeUsagePayload(current, payload) {
   const incoming = payload?.usage || payload?.response?.usage || payload?.message?.usage;
   if (!incoming || typeof incoming !== 'object') return current || {};
   const previous = current?.usage || {};
-  return { ...current, ...payload, usage: { ...previous, ...incoming } };
+  return { ...current, ...payload, model: payload.model || payload.response?.model || payload.message?.model || current?.model,
+    usage: { ...previous, ...incoming } };
 }
 
-function usageFromCliPayload(payload) {
-  const usage = payload?.usage || payload?.message?.usage || {};
-  const numberValue = (...values) => {
-    const value = values.find((item) => item !== undefined && item !== null && item !== '');
-    const number = Number(value);
-    return Number.isFinite(number) ? Math.max(0, number) : 0;
-  };
-  const cacheReadTokens = numberValue(usage.cached_input_tokens, usage.cache_read_input_tokens, usage.cache_read_tokens,
-    usage.prompt_tokens_details?.cached_tokens, usage.input_tokens_details?.cached_tokens);
-  const cacheWriteTokens = numberValue(usage.cache_write_input_tokens, usage.cache_creation_input_tokens,
-    usage.cache_write_tokens, usage.prompt_tokens_details?.cache_creation_tokens);
-  const rawInputTokens = numberValue(usage.input_tokens, usage.prompt_tokens);
-  const inputTokens = Math.max(0, rawInputTokens - cacheReadTokens);
-  const outputTokens = numberValue(usage.output_tokens, usage.completion_tokens);
-  const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens || numberValue(usage.total_tokens);
-  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens };
-}
+function usageFromCliPayload(payload, protocol = 'codex') { return normalizeUsage(payload, protocol); }
 
 function configProviders(configPath) {
   if (!configPath || !fs.existsSync(configPath)) return {};
@@ -1250,6 +1211,7 @@ function configProviders(configPath) {
       baseUrl: textValue(provider?.base_url || provider?.baseURL),
       model: textValue(provider?.model)
     }]));
+    if (config.openai_base_url) result.openai = { name: 'Codex CLI · openai', baseUrl: textValue(config.openai_base_url) };
     result.__defaultModel = textValue(config.model);
     return result;
   } catch {
@@ -1269,22 +1231,22 @@ function comparableUrl(value) {
 function matchCliStation(stations, baseUrl, providerName) {
   const comparable = comparableUrl(baseUrl);
   if (comparable) {
-    const exact = stations.find((station) => comparableUrl(station.baseUrl) === comparable);
-    if (exact) return exact;
+    const exact = stations.filter((station) => comparableUrl(station.baseUrl) === comparable);
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) return null;
   }
   const normalizedName = textValue(providerName).toLowerCase();
-  return stations.find((station) => textValue(station.name).toLowerCase() === normalizedName) || null;
+  const named = stations.filter((station) => textValue(station.name).toLowerCase() === normalizedName);
+  return named.length === 1 ? named[0] : null;
 }
 
-async function walkJsonl(root, maxFiles = 200) {
+async function walkJsonl(root) {
   if (!root || !fs.existsSync(root)) return [];
   const files = [];
   const visit = async (directory) => {
-    if (files.length >= maxFiles) return;
     let entries = [];
     try { entries = await fs.promises.readdir(directory, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
-      if (files.length >= maxFiles) return;
       const fullPath = path.join(directory, entry.name);
       if (entry.isDirectory()) await visit(fullPath);
       else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
@@ -1301,8 +1263,11 @@ async function walkJsonl(root, maxFiles = 200) {
 
 async function readCodexUsageFiles(root, providerConfig, fileCache = {}) {
   const records = [];
-  const signature = `codex-v3:${JSON.stringify(providerConfig || {})}`;
-  for (const file of await walkJsonl(root)) {
+  const signature = `codex-v5:${JSON.stringify(providerConfig || {})}`;
+  const files = await walkJsonl(root);
+  const currentFiles = new Set(files.map(file => file.path));
+  for (const key of Object.keys(fileCache)) if (!currentFiles.has(key)) delete fileCache[key];
+  for (const file of files) {
     const cached = fileCache[file.path];
     if (cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size
       && cached.signature === signature && Array.isArray(cached.records)) {
@@ -1337,16 +1302,17 @@ async function readCodexUsageFiles(root, providerConfig, fileCache = {}) {
         const providerId = textValue(session.model_provider || payload.model_provider) || 'custom';
         const provider = providerConfig[providerId] || {};
         pendingUsage.push({ item, payload, usage, providerId, provider,
-          sessionId: textValue(session.session_id), sessionModel: textValue(session.model) });
+          sessionId: textValue(session.session_id || session.id), sessionModel: textValue(session.model) });
       }
       for (const { item, payload, usage, providerId, provider, sessionId, sessionModel } of pendingUsage) {
         fileRecords.push({
           importKey: `codex:${payload.session_id || sessionId || path.basename(file.path)}:${payload.response_id || payload.turn_id || item.timestamp}`,
           source: provider.name || `Codex CLI · ${providerId}`,
           providerId, baseUrl: provider.baseUrl,
+          sessionId: textValue(payload.session_id || sessionId).replace(/^codex_/, ''), responseId: textValue(payload.response_id),
           model: textValue(payload.model || turnModels.get(payload.turn_id) || sessionModel || provider.model || providerConfig.__defaultModel) || '未知模型',
           timestamp: item.timestamp || payload.timestamp || session.timestamp,
-          usage, sourceType: 'codex-cli', detail: 'Codex CLI 会话同步'
+          usage, usageVersion: 'codex-v4', sourceType: 'codex-cli', detail: 'Codex CLI 会话同步'
         });
       }
     } finally {
@@ -1361,8 +1327,11 @@ async function readCodexUsageFiles(root, providerConfig, fileCache = {}) {
 
 async function readClaudeUsageFiles(root, fileCache = {}) {
   const records = [];
-  const signature = 'claude-v1';
-  for (const file of await walkJsonl(root)) {
+  const signature = 'claude-v2';
+  const files = await walkJsonl(root);
+  const currentFiles = new Set(files.map(file => file.path));
+  for (const key of Object.keys(fileCache)) if (!currentFiles.has(key)) delete fileCache[key];
+  for (const file of files) {
     const cached = fileCache[file.path];
     if (cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size
       && cached.signature === signature && Array.isArray(cached.records)) {
@@ -1378,13 +1347,13 @@ async function readClaudeUsageFiles(root, fileCache = {}) {
         let item;
         try { item = JSON.parse(line); } catch { continue; }
         if (item.type !== 'assistant' || !item.message?.usage) continue;
-        const usage = usageFromCliPayload(item.message);
+        const usage = usageFromCliPayload(item.message, 'claude');
         if (!usage.totalTokens) continue;
         fileRecords.push({
           importKey: `claude:${item.uuid || item.message.id || item.timestamp}`,
           source: `Claude Code${item.message.model ? ` · ${item.message.model}` : ''}`,
           providerId: '', baseUrl: '', model: textValue(item.message.model) || 'Claude Code',
-          timestamp: item.timestamp, usage, sourceType: 'claude-cli', detail: 'Claude Code 会话同步'
+          timestamp: item.timestamp, usage, usageVersion: 'claude-v2', sourceType: 'claude-cli', detail: 'Claude Code 会话同步'
         });
       }
     } finally {
@@ -1401,25 +1370,51 @@ function cliRecordFromUsage(record, station) {
   return {
     id: crypto.randomUUID(), importKey: record.importKey, source: station?.name || record.source,
     originalSource: record.source,
+    providerId: record.providerId, sessionId: record.sessionId, responseId: record.responseId,
+    ...(record.sourceType === 'cc-switch' ? { requestId: record.requestId, requestModel: record.requestModel, baseUrl: record.baseUrl } : {}),
     token: station?.tokenName || record.sourceType, timestamp: new Date(record.timestamp || Date.now()).toISOString(),
-    model: record.model, stream: null, tokens: record.usage.totalTokens,
+    model: record.model, stream: record.sourceType === 'cc-switch' ? record.stream : null, tokens: record.usage.totalTokens,
+    usageVersion: record.usageVersion, breakdownEstimated: record.usage.breakdownEstimated === true,
     inputTokens: record.usage.inputTokens, outputTokens: record.usage.outputTokens,
     cacheReadTokens: record.usage.cacheReadTokens, cacheWriteTokens: record.usage.cacheWriteTokens,
     cacheHitRate: record.usage.inputTokens + record.usage.cacheReadTokens
       ? Number((record.usage.cacheReadTokens / (record.usage.inputTokens + record.usage.cacheReadTokens) * 100).toFixed(1)) : 0,
     reasoning: '未设置', cost: station ? usageCost(record.usage, station) : 0, costUnit: station ? effectiveBalanceUnit(station) : 'USD', costSource: 'estimated', multiplier: Number(station?.multiplier || 1), ttft: null, duration: null, tps: null,
     statusCode: null, result: '已同步', detail: record.detail, dataSource: 'CLI usage', time: '已同步', sourceType: record.sourceType,
-    sourceApp: record.sourceApp || (record.sourceType === 'codex-cli' ? 'Codex' : 'Claude Code')
+    sourceApp: record.sourceApp || (record.sourceType === 'codex-cli' ? 'Codex' : 'Claude Code'),
+    ...(record.sourceType === 'cc-switch' ? { dataSource: 'CC Switch 路由',
+      statusCode: record.statusCode, ttft: record.ttft, duration: record.duration,
+      tps: record.duration > (record.ttft || 0) ? Number((record.usage.outputTokens / (record.duration - (record.ttft || 0))).toFixed(1)) : null,
+      result: record.statusCode == null ? '已同步' : record.statusCode >= 200 && record.statusCode < 400 ? '成功' : '失败' } : {})
   };
 }
 
 function migrateLegacyCliCalls(state, records) {
   const recordsByImportKey = new Map(records.map((record) => [record.importKey, record]));
   let migratedCount = 0;
-  const migrate = (call) => {
+  const migrate = (call, station) => {
     if (!['codex-cli', 'claude-cli'].includes(call.sourceType)) return;
     const record = call.importKey ? recordsByImportKey.get(call.importKey) : null;
     let changed = false;
+    const zeroBucketsWithTotal = Number(call.tokens) > 0 && ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
+      .every(key => call[key] === 0);
+    if (record?.usageVersion && call.usageVersion !== record.usageVersion
+      && (call.sourceType === 'claude-cli' || zeroBucketsWithTotal)) {
+      const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
+      const previous = Object.fromEntries([...fields, 'tokens', 'breakdownEstimated'].map(key => [key, call[key] ?? null]));
+      const next = { ...Object.fromEntries(fields.map(key => [key, record.usage[key]])),
+        tokens: record.usage.totalTokens, breakdownEstimated: record.usage.breakdownEstimated === true };
+      if (fields.some(key => Number(call[key] || 0) !== next[key]) || Number(call.tokens || 0) !== next.tokens) {
+        call.usageRepairs ||= [];
+        call.usageRepairs.push({ version: record.usageVersion, repairedAt: nowIso(), previous, next,
+          reason: '从原始 CLI 用量重新解析分项' });
+      }
+      Object.assign(call, next, { usageVersion: record.usageVersion });
+      call.cacheHitRate = next.inputTokens + next.cacheReadTokens
+        ? Number((next.cacheReadTokens / (next.inputTokens + next.cacheReadTokens) * 100).toFixed(1)) : 0;
+      if (!call.costSource || call.costSource === 'estimated') call.cost = station ? usageCost(record.usage, station) : null;
+      changed = true;
+    }
     const model = textValue(record?.model);
     if (model && model !== '未知模型' && call.model !== model) {
       call.model = model;
@@ -1445,12 +1440,12 @@ function migrateLegacyCliCalls(state, records) {
     }
     if (changed) migratedCount += 1;
   };
-  for (const station of state.stations) for (const call of station.calls || []) migrate(call);
+  for (const station of state.stations) for (const call of station.calls || []) migrate(call, station);
   for (const call of state.cliCalls || []) migrate(call);
   return migratedCount;
 }
 
-async function syncCliUsage(state, options = {}) {
+async function scanCliUsage(state, options = {}) {
   const paths = cliPaths(options.cliPaths);
   const providers = configProviders(paths.codexConfig);
   state.cliFileCache = state.cliFileCache && typeof state.cliFileCache === 'object' ? state.cliFileCache : {};
@@ -1464,7 +1459,39 @@ async function syncCliUsage(state, options = {}) {
     ...(options.includeClaude === false ? [] : await readClaudeUsageFiles(paths.claudeProjects, state.cliFileCache.claude)),
     ...harness.records, ...(workBuddy?.records || [])
   ];
-  const migratedCount = migrateLegacyCliCalls(state, records);
+  const routing = options.ccSwitchEnabled === false || state.settings.ccSwitchMonitoring === false
+    ? null : readCcSwitchUsage(options.ccSwitchDbPath, state.ccSwitchCheckpoint);
+  return { records: [...records, ...(routing?.records || [])], harness, workBuddy, routing, cliFileCache: state.cliFileCache };
+}
+
+function reconcileCliAttribution(state, records = []) {
+  const byKey = new Map(records.map(record => [record.importKey, record]));
+  state.cliCalls = (state.cliCalls || []).filter(call => {
+    const record = byKey.get(call.importKey);
+    const source = call.mappingSource || call.originalSource || call.source;
+    const mapped = sourceAttribution.mappedStation(state, source);
+    const station = mapped || (call.sourceType === 'workbuddy' ? null : matchCliStation(state.stations,
+      call.sourceType === 'deepseek-harness' ? '' : record?.baseUrl || call.baseUrl, source));
+    if (!station) return true;
+    call.originalSource ||= call.source;
+    if (mapped) call.mappingSource = source;
+    call.source = station.name;
+    if (call.id && station.calls.some(existing => existing.id === call.id)) {
+      call.originalLogId ||= call.id;
+      call.id = crypto.randomUUID();
+    }
+    station.calls.push(call);
+    return false;
+  });
+}
+
+function applyCliUsage(state, { records, harness, workBuddy, routing, cliFileCache, routesOnly = false }) {
+  if (!routesOnly) {
+    state.cliFileCache = cliFileCache;
+    if (state._sqlite) state._cacheLoaded = true;
+  }
+  reconcileCliAttribution(state, records);
+  let migratedCount = routesOnly ? 0 : migrateLegacyCliCalls(state, records);
   if (!Array.isArray(state.cliImportedKeys)) {
     const legacyCliCalls = state.stations.flatMap((station) => (station.calls || []).filter((call) => call.sourceType === 'codex-cli'));
     const latestLegacyTimestamp = legacyCliCalls.reduce((latest, call) => {
@@ -1481,31 +1508,106 @@ async function syncCliUsage(state, options = {}) {
     ...(state.cliImportedKeys || [])
   ]);
   const initialKeys = new Set(knownKeys);
+  const importedKeys = new Set(state.cliImportedKeys || []);
   const imported = [];
   const unmatched = [];
+  const routeCalls = new Map([...state.stations.flatMap(station => (station.calls || []).map(call => ({ call, station }))),
+    ...(state.cliCalls || []).map(call => ({ call, station: null }))]
+    .filter(({ call }) => call.sourceType === 'cc-switch').map(entry => [entry.call.importKey, entry]));
   for (const record of records) {
     // Account-login Harness providers cannot be attributed to an arbitrary relay with the same model.
     const mapped = sourceAttribution.mappedStation(state, record.source);
     const station = mapped || (['deepseek-harness', 'workbuddy'].includes(record.sourceType) ? null : matchCliStation(state.stations, record.baseUrl, record.source));
     if (record.sourceType === 'codex-cli' && station && record.model !== '未知模型') station.cliModel = record.model;
-    if (knownKeys.has(record.importKey)) continue;
+    if (knownKeys.has(record.importKey)) {
+      const existing = record.sourceType === 'cc-switch' && routeCalls.get(record.importKey);
+      if (existing) {
+        const updated = cliRecordFromUsage(record, station);
+        updated.id = existing.call.id;
+        if (mapped) updated.mappingSource = String(record.source).trim();
+        if (!isDeepStrictEqual(existing.call, updated)) {
+          const ownerCalls = existing.station ? existing.station.calls : state.cliCalls;
+          ownerCalls.splice(ownerCalls.indexOf(existing.call), 1);
+          (station ? station.calls : state.cliCalls).push(updated);
+          migratedCount++;
+        }
+      }
+      continue;
+    }
     const call = cliRecordFromUsage(record, station);
     if (mapped) call.mappingSource = String(record.source).trim();
     if (station) {
-      station.calls = [call, ...(station.calls || [])];
+      station.calls.push(call);
       station.tokens = Number(station.tokens || 0) + call.tokens;
-      imported.push({ source: station.name, model: call.model, tokens: call.tokens });
+      imported.push({ importKey: record.importKey, source: station.name, model: call.model, tokens: call.tokens });
     } else {
-      state.cliCalls = [call, ...(state.cliCalls || [])];
-      unmatched.push({ source: call.source, model: call.model, tokens: call.tokens });
+      state.cliCalls.push(call);
+      const destination = record.sourceType === 'workbuddy' ? imported : unmatched;
+      destination.push({ importKey: record.importKey, source: call.source, model: call.model, tokens: call.tokens });
     }
     knownKeys.add(record.importKey);
-    state.cliImportedKeys.push(record.importKey);
+    importedKeys.add(record.importKey);
   }
-  state.cliSync = { checkedAt: nowIso(), importedCount: imported.length, unmatchedCount: unmatched.length, migratedCount,
-    workBuddy: workBuddy ? { ...workBuddy.diagnostics, importedCount: workBuddy.records.filter(record => !initialKeys.has(record.importKey)).length } : undefined,
-    harness: { ...harness.diagnostics, importedCount: harness.records.filter(record => !initialKeys.has(record.importKey)).length } };
-  return { imported, unmatched, migratedCount, scanned: records.length, checkedAt: state.cliSync.checkedAt };
+  state.cliImportedKeys = [...importedKeys];
+  const reconciled = reconcileCodexRouting(state, records);
+  migratedCount += reconciled.removedKeys.filter(key => initialKeys.has(key)).length;
+  const finalImports = entries => entries.filter(entry => !reconciled.suppressedKeys.has(entry.importKey))
+    .map(({ importKey, ...entry }) => entry);
+  const accepted = finalImports(imported), pendingAttribution = finalImports(unmatched);
+  for (const station of state.stations) station.tokens = stationAccounting.logTokens(station);
+  if (routing) state.ccSwitchCheckpoint = routing.checkpoint;
+  state.cliSync = { checkedAt: nowIso(), importedCount: accepted.length, unmatchedCount: pendingAttribution.length, migratedCount,
+    harness: harness ? { ...harness.diagnostics, importedCount: harness.records.filter(record => !initialKeys.has(record.importKey)).length } : state.cliSync?.harness,
+    workBuddy: workBuddy ? { ...workBuddy.diagnostics, importedCount: workBuddy.records.filter(record => !initialKeys.has(record.importKey)).length } : state.cliSync?.workBuddy,
+    ccSwitch: routing ? { ...routing.diagnostics, importedCount: routing.records.filter(record => !initialKeys.has(record.importKey)).length,
+      recordCount: [...state.stations.flatMap(station => station.calls || []), ...state.cliCalls].filter(call => call.sourceType === 'cc-switch').length,
+      lastProvider: routing.records.at(-1)?.source || state.cliSync?.ccSwitch?.lastProvider || '',
+      deduplicatedCount: reconciled.suppressed, pollSeconds: 3, checkedAt: nowIso() } : state.cliSync?.ccSwitch };
+  return { imported: accepted, unmatched: pendingAttribution, migratedCount, scanned: records.length, checkedAt: state.cliSync.checkedAt };
+}
+
+async function syncLocalUsage(dataDir, options, routesOnly = false) {
+  const key = path.resolve(dataDir);
+  const pending = cliSyncJobs.get(key);
+  if (pending) {
+    const result = await pending;
+    return !routesOnly && pending.routesOnly ? syncLocalUsage(dataDir, options) : result;
+  }
+  const store = usageStores.get(key);
+  const job = Promise.resolve().then(async () => {
+    let scan;
+    if (routesOnly) {
+      const metadata = store ? store.metadata() : readState(dataDir);
+      if (metadata.settings?.ccSwitchMonitoring === false) return null;
+      const routing = readCcSwitchUsage(options.ccSwitchDbPath, metadata.ccSwitchCheckpoint);
+      if (!routing.records.length && isDeepStrictEqual(routing.checkpoint, metadata.ccSwitchCheckpoint || {})
+        && routing.diagnostics.status === (metadata.cliSync?.ccSwitch?.status || 'missing')) return null;
+      scan = { records: routing.records, routing, routesOnly: true };
+    } else {
+      const state = readState(dataDir);
+      if (store) state.cliFileCache = store.fileCache();
+      scan = await scanCliUsage(state, options);
+    }
+    if (store && scan.routing?.records.length) store.backupBeforeUsageRepair('cc-switch-routing-v1');
+    const available = new Set(scan.records.map(record => record.importKey));
+    return enqueueStateWrite(dataDir, currentState => {
+      // A settings change may commit while the CLI files are being scanned.
+      // Discard that scan's routing data without advancing its checkpoint.
+      if (currentState.settings.ccSwitchMonitoring === false) {
+        scan = { ...scan, records: scan.records.filter(record => record.sourceType !== 'cc-switch'), routing: null };
+        if (routesOnly) return null;
+      }
+      const legacy = [...currentState.stations.flatMap(station => station.calls || []), ...(currentState.cliCalls || [])]
+        .some(call => available.has(call.importKey) && ((call.sourceType === 'claude-cli' && call.usageVersion !== 'claude-v2')
+          || (Number(call.tokens) > 0 && ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'].every(field => call[field] === 0))));
+      if (legacy && store) store.backupBeforeUsageRepair();
+      const result = applyCliUsage(currentState, scan);
+      return { ...publicState(currentState), ...result };
+    });
+  }).finally(() => cliSyncJobs.delete(key));
+  job.routesOnly = routesOnly;
+  cliSyncJobs.set(key, job);
+  return job;
 }
 
 async function readRaw(req) {
@@ -1561,7 +1663,7 @@ async function proxyRequest(req, res, station, upstreamPath, dataDir) {
         if (!line.startsWith('data:')) continue;
         try {
           const item = JSON.parse(line.slice(5).trim());
-          if (item.usage || item.message?.usage) usagePayload = mergeUsagePayload(usagePayload, item);
+          if (item.usage || item.response?.usage || item.message?.usage) usagePayload = mergeUsagePayload(usagePayload, item);
         } catch {}
       }
     };
@@ -1576,7 +1678,7 @@ async function proxyRequest(req, res, station, upstreamPath, dataDir) {
     if (streamText.startsWith('data:')) {
       try {
         const item = JSON.parse(streamText.slice(5).trim());
-        if (item.usage || item.message?.usage) usagePayload = mergeUsagePayload(usagePayload, item);
+        if (item.usage || item.response?.usage || item.message?.usage) usagePayload = mergeUsagePayload(usagePayload, item);
       } catch {}
     }
     call.payload = usagePayload; call.responseModel = usagePayload.model; call.endedAt = Date.now();
@@ -1705,8 +1807,9 @@ async function refreshStationSafely(dataDir, stationId) {
 
 async function refreshAllStationsSafely(dataDir, channel = null) {
   const snapshotState = readState(dataDir);
-  const inScope = station => !channel || isOfficialStation(station) === (channel === 'official');
-  const active = snapshotState.stations.filter((station) => !station.disabled && inScope(station));
+  const inScope = (station, state) => !channel ||
+    (isOfficialStation(station) || isWorkBuddyHistoryStation(station, state.sourceMappings)) === (channel === 'official');
+  const active = snapshotState.stations.filter((station) => !station.disabled && inScope(station, snapshotState));
   const before = active.map((station) => monitoringClone(station));
   const probes = active.map((station) => monitoringClone(station));
   const activeIds = new Set(active.map((station) => station.id));
@@ -1730,7 +1833,7 @@ async function refreshAllStationsSafely(dataDir, channel = null) {
         acceptRefresh(currentState, target, before[index], probes[index]);
         return result;
       });
-      for (const station of currentState.stations.filter((item) => item.disabled && inScope(item) && !activeIds.has(item.id))) {
+      for (const station of currentState.stations.filter((item) => item.disabled && inScope(item, currentState) && !activeIds.has(item.id))) {
         refreshResults.push({ id: station.id, name: station.name, skipped: true, modelStatus: 'paused', usageStatus: 'paused', lastError: '监控已暂停' });
       }
       return { ...publicState(currentState), refreshResults };
@@ -1757,7 +1860,15 @@ async function handleApi(req, res, url, options = {}) {
   if (store && req.method === 'GET' && url.pathname === '/api/history/tokens') return sendJson(res, 200, store.queryTokenHistory(url));
   if (store && req.method === 'GET' && url.pathname === '/api/history/corrections') return sendJson(res, 200, store.queryCorrections(url));
   if (req.method === 'GET' && url.pathname === '/api/health') {
-    return sendJson(res, 200, { ok: true, now: Date.now(), uptimeSeconds: Math.round(process.uptime()), runtime: options.runtime || 'desktop', sync: syncStateFor(dataDir) });
+    let routing = null;
+    if (options.ccSwitchEnabled) {
+      try {
+        const metadata = store ? store.metadata() : readState(dataDir);
+        routing = metadata.cliSync?.ccSwitch || null;
+        if (metadata.settings?.ccSwitchMonitoring === false) routing = { ...routing, status: 'disabled' };
+      } catch { /* Health remains available during state recovery. */ }
+    }
+    return sendJson(res, 200, { ok: true, accountingVersion: 2, now: Date.now(), uptimeSeconds: Math.round(process.uptime()), runtime: options.runtime || 'desktop', sync: syncStateFor(dataDir), routing });
   }
   const state = readState(dataDir);
   if (req.method === 'GET' && url.pathname === '/api/source-attribution') {
@@ -1850,6 +1961,7 @@ async function handleApi(req, res, url, options = {}) {
         existingKeys.add(key);
         imported.push({ name: candidate.name, id: station.id });
       }
+      reconcileCliAttribution(currentState);
       return { ...publicState(currentState), sourcePath: result.dbPath, imported, skipped };
     });
     return sendJson(res, 200, payload);
@@ -1858,9 +1970,7 @@ async function handleApi(req, res, url, options = {}) {
     return sendJson(res, 200, publicState(state));
   }
   if (req.method === 'GET' && url.pathname === '/api/overview') {
-    const catalog = options.pricingEnabled ? await modelPricing.loadCatalog(dataDir) : options.pricingCatalog;
-    return sendJson(res, 200, overviewStats(state, { days: Number(url.searchParams.get('days') || 7), timeZone: url.searchParams.get('timeZone') || 'UTC',
-      priceCall: catalog ? (call, station) => modelPricing.priceCall(call, station, catalog) : undefined }));
+    return sendJson(res, 200, overviewStats(state, { days: Number(url.searchParams.get('days') || 7), timeZone: url.searchParams.get('timeZone') || 'UTC' }));
   }
   if (req.method === 'GET' && url.pathname === '/api/logs') {
     const catalog = options.pricingEnabled ? await modelPricing.loadCatalog(dataDir) : options.pricingCatalog;
@@ -1930,10 +2040,7 @@ async function handleApi(req, res, url, options = {}) {
     return sendJson(res, 200, { updatedAt: catalog.updatedAt, error: catalog.error || '', modelCount: Object.keys(catalog.models || {}).length });
   }
   if (req.method === 'POST' && url.pathname === '/api/logs/sync-cli') {
-    const payload = await enqueueStateWrite(dataDir, async (currentState) => {
-      const result = await syncCliUsage(currentState, options);
-      return { ...publicState(currentState), ...result };
-    });
+    const payload = await syncLocalUsage(dataDir, options);
     return sendJson(res, 200, payload);
   }
   if (req.method === 'POST' && url.pathname === '/api/stations/test') {
@@ -1951,6 +2058,13 @@ async function handleApi(req, res, url, options = {}) {
   if (req.method === 'PATCH' && url.pathname === '/api/settings') {
     const input = await readJson(req);
     const payload = await enqueueStateWrite(dataDir, (currentState) => {
+      if (input.ccSwitchMonitoring !== undefined) {
+        if (typeof input.ccSwitchMonitoring !== 'boolean') throw new Error('CC Switch 监听设置必须为开启或关闭');
+        currentState.settings.ccSwitchMonitoring = input.ccSwitchMonitoring;
+        currentState.cliSync ||= {};
+        currentState.cliSync.ccSwitch = { ...currentState.cliSync.ccSwitch,
+          status: input.ccSwitchMonitoring ? 'waiting' : 'disabled', checkedAt: nowIso() };
+      }
       if (input.refreshMinutes !== undefined) {
         const refreshMinutes = Number(input.refreshMinutes);
         if (![5, 10, 60].includes(refreshMinutes)) throw new Error('刷新周期只支持 5、10 或 60 分钟');
@@ -1966,6 +2080,7 @@ async function handleApi(req, res, url, options = {}) {
     const payload = await enqueueStateWrite(dataDir, (currentState) => {
       const station = stationFromInput(input, stationDefaults(crypto.randomUUID(), { name: '' }));
       currentState.stations.push(station);
+      reconcileCliAttribution(currentState);
       return publicState(currentState);
     });
     return sendJson(res, 201, payload);
@@ -2021,6 +2136,7 @@ async function handleApi(req, res, url, options = {}) {
       const previousName = currentStation.name;
       Object.assign(currentStation, updated);
       sourceAttribution.renameSources(currentStation, previousName);
+      reconcileCliAttribution(currentState);
       return publicState(currentState);
     });
     return sendJson(res, 200, payload);
@@ -2062,8 +2178,9 @@ function serveStatic(req, res, url, publicDir = PUBLIC_DIR, runtime = 'desktop')
   });
 }
 
-function createServer({ runtime = 'desktop', dataDir = runtime === 'web' ? WEB_DATA_DIR : DEFAULT_DATA_DIR, publicDir = PUBLIC_DIR, port = PORT, ccSwitchDbPath, cliPaths: cliPathOverrides, pricingEnabled = false, pricingCatalog, harnessEnabled = false, workBuddyEnabled = false, sqliteEnabled = false, codexAccount = createAccountMonitor() } = {}) {
-  if (runtime === 'web') ensureState(dataDir, true);
+function createServer({ runtime = 'desktop', dataDir = runtime === 'web' ? WEB_DATA_DIR : DEFAULT_DATA_DIR, publicDir = PUBLIC_DIR, port = PORT, ccSwitchDbPath, cliPaths: cliPathOverrides, pricingEnabled = false, pricingCatalog, harnessEnabled = false, sqliteEnabled = false,
+  workBuddyEnabled = false, ccSwitchEnabled = Boolean(ccSwitchDbPath), ccSwitchPollMs = 3000, codexAccount = createAccountMonitor() } = {}) {
+  ensureState(dataDir, runtime === 'web');
   const storeKey = path.resolve(dataDir);
   let store;
   if (sqliteEnabled) {
@@ -2074,23 +2191,32 @@ function createServer({ runtime = 'desktop', dataDir = runtime === 'web' ? WEB_D
     if (migratedState._correctionsMigrated) store.save(migratedState);
     usageStores.set(storeKey, store);
   }
-  const workBuddyCache = workBuddyEnabled ? new Map() : null;
+  const options = { dataDir, ccSwitchDbPath, cliPaths: cliPathOverrides, pricingEnabled, pricingCatalog, codexAccount,
+    includeHarness: harnessEnabled, workBuddyCache: workBuddyEnabled ? new Map() : null, runtime, ccSwitchEnabled };
+  let closing = false;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     try {
-      if (url.pathname.startsWith('/api/')) await handleApi(req, res, url, { dataDir, ccSwitchDbPath, cliPaths: cliPathOverrides, pricingEnabled, pricingCatalog, includeHarness: harnessEnabled, workBuddyCache, runtime, codexAccount });
+      if (url.pathname.startsWith('/api/')) await handleApi(req, res, url, options);
       else if (req.method === 'GET') serveStatic(req, res, url, publicDir, runtime);
       else sendError(res, 405, '不支持这个请求方法');
     } catch (error) {
-      if (!res.headersSent) sendError(res, 400, error.message || '请求处理失败');
+      if (!res.headersSent) sendError(res, error.code === 'STATE_CONFLICT' ? 409 : 400, error.message || '请求处理失败');
     }
   });
   const ready = new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => resolve(server.address().port));
   });
+  const poll = () => { if (!closing) syncLocalUsage(dataDir, options, true).catch(() => {}); };
+  const routeTimer = ccSwitchEnabled && ccSwitchPollMs > 0 ? setInterval(poll, Math.max(50, ccSwitchPollMs)) : null;
+  routeTimer?.unref();
+  if (routeTimer) ready.then(poll, () => {});
   return { server, ready, get port() { return server.address()?.port; }, close: async () => {
+    closing = true;
+    clearInterval(routeTimer);
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await cliSyncJobs.get(storeKey)?.catch(() => {});
     await stateWriteQueues.get(storeKey)?.catch(() => {});
     if (store) { store.close(); usageStores.delete(storeKey); }
     syncStates.delete(storeKey);
@@ -2098,7 +2224,7 @@ function createServer({ runtime = 'desktop', dataDir = runtime === 'web' ? WEB_D
 }
 
 if (require.main === module) {
-  const app = createServer({ pricingEnabled: true, harnessEnabled: true, workBuddyEnabled: true });
+  const app = createServer({ pricingEnabled: true, harnessEnabled: true, workBuddyEnabled: true, ccSwitchEnabled: true });
   app.ready.then((port) => console.log(`Token monitor running at http://127.0.0.1:${port}`));
 }
 

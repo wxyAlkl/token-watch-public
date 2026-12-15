@@ -12,6 +12,7 @@ function attributionStatus(state) {
   const names = new Set(state.stations.map(station => station.name));
   const pending = new Map();
   const collect = (call, station) => {
+    if (call.sourceType === 'workbuddy') return;
     if (!isUsage(call)) return;
     const source = sourceName(call, station);
     if (station && names.has(source)) return;

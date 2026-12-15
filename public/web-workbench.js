@@ -36,7 +36,7 @@
   const sidebar = one('.sidebar');
   const settings = details('运行设置', '刷新与额度提醒', 'runtime-settings', matchMedia('(min-width: 1100px)').matches);
   const settingsBody = node('div', 'runtime-settings-body');
-  ['.select-label', '.select-wrap', '#openAlertSettings'].forEach(selector => settingsBody.append(one(selector)));
+  ['.select-label', '.select-wrap', '#openAlertSettings', '#ccSwitchMonitoringControl'].forEach(selector => settingsBody.append(one(selector)));
   settings.append(settingsBody);
   one('.sidebar-label-spaced').replaceWith(settings);
   matchMedia('(min-width: 1100px)').addEventListener('change', event => { settings.open = event.matches; });
@@ -281,8 +281,8 @@
       one('#stationModal .modal').scrollTop = 0;
     },
     beforeStations() {
-      stationFocus = document.activeElement.closest('.station-grid') ? rememberTarget(document.activeElement) : null;
-      all('.station-grid .station-card').forEach(card => {
+      stationFocus = document.activeElement.closest('[data-station-id]') ? rememberTarget(document.activeElement) : null;
+      all('[data-station-id]').forEach(card => {
         expanded.set(card.dataset.stationId, [...card.querySelectorAll('details')].filter(item => item.open).map(item => item.dataset.section || item.className));
       });
     },
@@ -304,7 +304,10 @@
         breakdown.append(content);
         card.querySelector('.station-history-menu').before(breakdown);
         card.querySelector('.station-history-menu summary').textContent = '管理与历史校准';
-        card.querySelectorAll('details').forEach(item => { item.open = (expanded.get(card.dataset.stationId) || []).includes(item.dataset.section || item.className); });
+      });
+      all('[data-station-id]').forEach(card => {
+        const openSections = expanded.get(card.dataset.stationId) || [];
+        card.querySelectorAll('details').forEach(item => { item.open = openSections.includes(item.dataset.section || item.className); });
       });
       filterStations();
       lucide.createIcons();

@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#101d33">
     <link rel="icon" type="image/svg+xml" href="/icons/token-watch.svg">
     <title>Token Watch · 中转站监控台</title>
-    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/styles.css?v=20261125d">
     <link rel="stylesheet" href="/web-workbench.css">
   </head>
   <body data-runtime="desktop">
@@ -34,6 +34,7 @@
           <span>⌄</span>
         </div>
         <button class="runtime-alert-button" id="openAlertSettings" type="button" title="额度警告设置"><i data-lucide="bell-ring"></i><span>额度警告</span><span id="alertSettingState">已开启</span></button>
+        <label class="cc-switch-toggle" id="ccSwitchMonitoringControl" title="关闭后停止读取 CC Switch 路由日志，保留已有历史"><input id="ccSwitchMonitoring" type="checkbox" role="switch" checked><span>CC Switch 监听</span><small id="ccSwitchMonitoringState">已开启</small></label>
         <div class="sidebar-foot">
           <div class="sync-orbit"><span></span></div>
           <div><small>本地服务</small><strong id="serviceStatus">正在连接</strong></div>
@@ -76,12 +77,12 @@
           <article class="kpi-card kpi-today">
             <div class="kpi-top"><span class="kpi-label">当前额度已用</span><span class="kpi-icon">Σ</span></div>
             <strong class="kpi-value" id="todaySpend">--</strong>
-            <div class="kpi-meta"><span class="neutral-mark">—</span><span>累计额度 - 当前余额</span></div>
+            <div class="kpi-meta"><span class="neutral-mark">—</span><span>可信额度上限 - 当前余额</span></div>
           </article>
           <article class="kpi-card kpi-total">
             <div class="kpi-top"><span class="kpi-label">历史额度消耗</span><span class="kpi-icon">Σ</span></div>
             <strong class="kpi-value" id="totalSpend">--</strong>
-            <div class="kpi-meta"><span>按每次余额下降累计</span><span id="modelSummary">— 个模型可用</span></div>
+            <div class="kpi-meta"><span>余额下降累计 + 历史校正</span><span id="modelSummary">— 个模型可用</span></div>
           </article>
         </section>
 
@@ -89,9 +90,9 @@
         <div class="overview-chart-toolbar"><span id="overviewPeriod">最近 7 天</span><div class="segmented-control" role="group" aria-label="图表时间范围"><button type="button" data-overview-days="7" aria-pressed="true">7 天</button><button type="button" data-overview-days="30" aria-pressed="false">30 天</button></div></div>
         <section class="overview-charts" aria-label="调用使用统计">
           <article class="analytics-panel model-panel">
-            <div class="panel-heading"><h2>模型分布</h2><span id="overviewRequestCount" class="analytics-caption">0 次调用</span></div>
+            <div class="panel-heading"><h2>已归属模型分布</h2><span id="overviewRequestCount" class="analytics-caption">0 次调用</span></div>
             <div class="model-distribution"><div class="doughnut-wrap"><canvas id="modelChart" role="img" aria-label="按 Token 总量统计的模型分布"></canvas><div class="doughnut-center"><strong id="chartTokenTotal">0</strong><span>Tokens</span></div></div>
-              <div class="model-table-wrap"><table class="model-table"><thead><tr><th>模型</th><th>调用数</th><th>Token</th><th>实际费用</th><th>估算费用</th></tr></thead><tbody id="modelStatsBody"></tbody></table></div></div>
+              <div class="model-table-wrap"><table class="model-table"><thead><tr><th>模型</th><th>调用数</th><th>Token</th></tr></thead><tbody id="modelStatsBody"></tbody></table></div></div>
           </article>
           <article class="analytics-panel token-trend-panel">
             <div class="panel-heading"><h2>Token 使用趋势</h2><span id="overviewChartError" class="analytics-caption" aria-live="polite"></span></div>
@@ -109,13 +110,24 @@
         </div>
 
         <div class="page-view" data-page="official" hidden>
-        <section class="analytics-panel codex-account" aria-labelledby="codexAccountHeading">
+        <section class="analytics-panel official-account" aria-labelledby="codexAccountHeading">
           <div class="panel-heading"><h2 id="codexAccountHeading">Codex 官方账号</h2><button type="button" class="text-button" id="refreshCodexAccount">刷新账号</button></div>
           <p class="analytics-caption" id="codexAccountStatus" role="status">正在读取本机登录账号…</p>
-          <div class="codex-metrics" id="codexAccountMetrics"></div>
+          <div class="official-metrics" id="codexAccountMetrics"></div>
           <details id="codexAccountHistory" hidden><summary>每日 Token 明细</summary><dl class="status-list" id="codexAccountDays"></dl></details>
         </section>
-          <section aria-labelledby="officialDsTitle"><div class="section-heading"><h2 id="officialDsTitle">DeepSeek 官方 API</h2><button class="text-button" type="button" id="addDeepSeekAccount">添加账号</button></div><div id="officialStationGrid" class="station-grid" aria-label="DeepSeek 官方账号"></div></section>
+          <section class="analytics-panel official-account" aria-labelledby="workBuddyHeading">
+            <div class="panel-heading"><h2 id="workBuddyHeading">WorkBuddy 会话用量</h2></div>
+            <p class="analytics-caption" id="workBuddyStatus" role="status">等待同步本机会话</p>
+            <div class="official-metrics">
+              <div><span>累计 Token</span><strong id="workBuddyTotal">—</strong><small id="workBuddyParts"></small></div>
+              <div><span>已记录调用</span><strong id="workBuddyCalls">—</strong></div>
+            </div>
+          </section>
+          <section class="analytics-panel official-account" aria-labelledby="officialDsTitle">
+            <div class="panel-heading"><h2 id="officialDsTitle">DeepSeek 官方 API</h2><button class="text-button" type="button" id="addDeepSeekAccount">添加账号</button></div>
+            <div id="officialStationGrid"><p class="analytics-caption">正在读取账号…</p></div>
+          </section>
         </div>
 
         <div class="page-view" data-page="stations" hidden>
@@ -152,8 +164,8 @@
           <div data-history-panel="calls">
           <div class="log-pagination" id="logPagination" hidden><span id="logPageLabel"></span><button class="secondary-button" id="logPreviousPage" type="button" title="上一页" aria-label="上一页">←</button><button class="secondary-button" id="logNextPage" type="button" title="下一页" aria-label="下一页">→</button></div>
           <div class="section-heading log-heading"><div><span class="section-kicker">REQUEST JOURNAL</span><h2>调用日志 <small>（按时间范围筛选）</small></h2></div><div class="log-actions"><button class="secondary-button cli-sync-button" type="button" id="syncCliButton" title="同步本机 CLI 会话用量"><span>⇄</span>同步 CLI 用量</button><button class="secondary-button export-button" type="button" id="exportCsvButton" title="导出当前筛选结果为 CSV"><span>⇩</span>CSV</button><button class="secondary-button export-button" type="button" id="exportJsonButton" title="导出当前筛选结果为 JSON"><span>⇩</span>JSON</button><button class="icon-button log-refresh" type="button" id="refreshLogsButton" title="刷新调用日志"><span>↻</span></button></div></div>
-          <div class="log-summary"><span class="log-chip usage-chip"><i></i><span>估算费用</span><strong id="logUsage">--</strong></span><span class="log-chip rpm-chip"><i></i><span>调用数</span><strong id="logRpm">0</strong></span><span class="log-chip tpm-chip"><i></i><span>Token 总量</span><strong id="logTpm">0</strong></span><span class="log-hint">数据来自本地代理与 CLI usage</span></div>
-          <div class="pricing-status-row"><span id="logPricingStatus" aria-live="polite"></span><button id="refreshPricingButton" class="text-button" type="button" title="更新 models.dev 价格">更新模型价格</button></div>
+          <div class="log-summary"><span class="log-chip usage-chip"><i></i><span>估算费用</span><strong id="logUsage">--</strong></span><span class="log-chip rpm-chip"><i></i><span>调用数</span><strong id="logRpm">0</strong></span><span class="log-chip tpm-chip"><i></i><span>Token 总量</span><strong id="logTpm">0</strong></span><span class="log-hint">实测 Token · 费用为模型估算，与中转额度下降分开统计</span></div>
+          <div class="pricing-status-row"><span id="logPricingStatus" aria-live="polite"></span><button id="refreshPricingButton" class="text-button" type="button" title="更新 models.dev 价格">更新模型价格</button><span id="ccSwitchRouteStatus" aria-live="polite">CC Switch · 等待读取</span></div>
           <div class="log-toolbar">
             <label class="log-filter date-filter"><span>时间范围</span><select id="logDateFilter"><option value="all">全部</option><option value="24h">最近 24 小时</option><option value="today">今日</option><option value="7d">最近 7 天</option><option value="30d">最近 30 天</option></select></label>
             <label class="log-filter"><span>模型名称</span><input id="logModelFilter" type="search" placeholder="筛选模型"></label>
@@ -259,10 +271,10 @@
     <div class="toast-region" id="toastRegion" aria-live="polite"></div>
     <script src="/vendor/chart.js"></script>
     <script src="/vendor/lucide.js"></script>
-    <script src="/monitor-channels.js"></script>
+    <script src="/monitor-channels.js?v=20261125c"></script>
     <script src="/quota-policy.js"></script>
     <script src="/balance-alerts.js"></script>
-    <script src="/dashboard-format.js"></script>
+    <script src="/dashboard-format.js?v=20261118b"></script>
     <script src="/overview-charts.js"></script>
     <div class="modal-backdrop" id="historyExportModal" hidden>
       <section class="modal history-export-modal" role="dialog" aria-modal="true" aria-labelledby="historyExportTitle">
@@ -299,7 +311,7 @@
       </section>
     </div>
     <script src="/history-export-format.js"></script>
-    <script src="/web-workbench.js?v=20261125b"></script>
-    <script src="/app.js?v=20261125b"></script>
+    <script src="/web-workbench.js?v=20261125d"></script>
+    <script src="/app.js?v=20261125d"></script>
   </body>
 </html>

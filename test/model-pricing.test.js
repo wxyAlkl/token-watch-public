@@ -59,7 +59,8 @@ test('log summaries exclude calibration and pricing neither changes records nor 
   assert.equal(result.summary.requestCount, 1); assert.equal(result.logs.length, 2);
   assert.equal(call.cost, 99); assert.equal(station.totalSpend, 300);
   const chart = overviewStats(state, { priceCall: (c, s) => priceCall(c, s, catalog) });
-  assert.equal(chart.models[0].estimatedCostByUnit.USD, 0.43);
+  assert.equal('estimatedCostByUnit' in chart.models[0], false);
+  assert.equal(chart.tokens, 180000);
 });
 
 test('overview ignores remote totals and estimates, using only quota ledger and call token buckets', async t => {
